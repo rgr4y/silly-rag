@@ -8,7 +8,7 @@
 #   pdf2txt -l                 # preserve layout (columns/tables)
 #   pdf2txt -j N               # N parallel jobs (default: all cores)
 #
-# Deps: pdftotext (poppler), qpdf, parallel. Optional: ocrmypdf for scans.
+# Deps: pdftotext (poppler). Optional: qpdf (decrypt), parallel/xargs (speed), ocrmypdf/tesseract/mutool/pdfminer (OCR fallback).
 
 set -euo pipefail
 
@@ -82,58 +82,49 @@ TARGET_DIR="${1:-$PWD}"
 cd "$TARGET_DIR" || { echo "no such dir: $TARGET_DIR" >&2; exit 1; }
 
 # dep checks
-for cmd in pdftotext qpdf parallel; do
-  command -v "$cmd" >/dev/null 2>&1 || {
-    echo "error: '$cmd' not found. Install: brew install poppler qpdf parallel" >&2
-    exit 127
-  }
-done
+command -v pdftotext >/dev/null 2>&1 || {
+  echo "error: 'pdftotext' not found. Install: brew install poppler" >&2
+  exit 127
+}
 
 shopt -s nullglob
 pdfs=(*.pdf)
 [ ${#pdfs[@]} -eq 0 ] && { echo "no PDFs in $TARGET_DIR" >&2; exit 0; }
 
-echo "=== decrypting any encrypted PDFs ==="
 unlocked=()
 skipped=()
-for f in "${pdfs[@]}"; do
-  # unencrypted or already decryptable
-  if qpdf --decrypt --replace-input "$f" 2>/dev/null; then
-    unlocked+=("$f")
-  else
-    skipped+=("$f")
+if command -v qpdf >/dev/null 2>&1; then
+  echo "=== decrypting any encrypted PDFs ==="
+  for f in "${pdfs[@]}"; do
+    if qpdf --decrypt --replace-input "$f" 2>/dev/null; then
+      unlocked+=("$f")
+    else
+      skipped+=("$f")
+    fi
+  done
+  if [ ${#skipped[@]} -gt 0 ]; then
+    echo "skipped ${#skipped[@]} password-protected PDF(s):"
+    printf '  %s\n' "${skipped[@]}"
   fi
-done
-if [ ${#skipped[@]} -gt 0 ]; then
-  echo "skipped ${#skipped[@]} password-protected PDF(s):"
-  printf '  %s\n' "${skipped[@]}"
+else
+  echo "warn: qpdf not found, skipping decrypt step" >&2
+  unlocked=("${pdfs[@]}")
 fi
 
 [ ${#unlocked[@]} -eq 0 ] && { echo "nothing to extract."; exit 0; }
 
 echo "=== extracting text (${#unlocked[@]} files) ==="
-# shellcheck disable=SC2086
-printf '%s\n' "${unlocked[@]}" | parallel $JOBS "pdftotext $LAYOUT {} {.}.txt"
+_ncpu=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
+_jobs="${JOBS:--j $_ncpu}"
+_jnum="${JOBS#-j }"; _jnum="${_jnum:-$_ncpu}"
 
-if [ "$OCR_FALLBACK" -eq 1 ]; then
-  command -v ocrmypdf >/dev/null 2>&1 || {
-    echo "warn: ocrmypdf not installed, skipping OCR fallback" >&2
-    exit 0
-  }
-  echo "=== OCR fallback for empty extractions ==="
-  empty=()
-  for t in *.txt; do
-    [ -s "$t" ] && continue
-    pdf="${t%.txt}.pdf"
-    [ -f "$pdf" ] && empty+=("$pdf")
-  done
-  if [ ${#empty[@]} -eq 0 ]; then
-    echo "all PDFs had text. no OCR needed."
-  else
-    echo "OCRing ${#empty[@]} scan(s)..."
-    # shellcheck disable=SC2086
-    parallel $JOBS 'ocrmypdf --sidecar {.}.txt --tagged-pdf-mode ignore --skip-text {} ocr_{} 2>&1 | tail -3' ::: "${empty[@]}"
-  fi
+if command -v parallel >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  printf '%s\n' "${unlocked[@]}" | parallel $_jobs extract_one
+elif command -v xargs >/dev/null 2>&1 && [ "$_ncpu" -gt 1 ] 2>/dev/null; then
+  printf '%s\n' "${unlocked[@]}" | xargs -P "$_jnum" -I{} bash -c 'extract_one "$@"' _ {}
+else
+  for f in "${unlocked[@]}"; do extract_one "$f"; done
 fi
 
 echo "done. $(ls -1 *.txt 2>/dev/null | wc -l | tr -d ' ') .txt files in $TARGET_DIR"
