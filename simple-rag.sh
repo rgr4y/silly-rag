@@ -36,7 +36,7 @@ CHUNK_CHARS="${CHUNK_CHARS:-6000}"
 OVERLAP="${OVERLAP:-400}"
 TOP_K="${TOP_K:-8}"
 BATCH_SIZE="${BATCH_SIZE:-50}"
-EXTS="${EXTS:-.php .js .vue .ts .tsx .jsx .py .md .txt}"
+EXTS="${EXTS:-.php .js .vue .ts .tsx .jsx .py .rs .md .txt}"
 ANSI_OUT="${ANSI_OUT:-0}"     # 1 = render markdown -> ANSI (glow > mdcat > sed fallback)
 SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are a codebase expert for the repo at $REPO. Answer using the provided context as primary source. You may synthesize and infer from partial matches — if context shows related pieces, connect them. Cite exact file paths (format: path:offset) inline. If context is truly unrelated to the question, say so and suggest better search terms. Be concise. Code snippets in markdown fences.
 
@@ -276,8 +276,17 @@ do_mcp() {
 
   while IFS= read -r req; do
     [[ -z "$req" ]] && continue
+    if ! jq -e . >/dev/null 2>&1 <<<"$req"; then
+      printf '%s\n' '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}'
+      continue
+    fi
     id=$(jq -r '.id // "null"' <<<"$req")
-    method=$(jq -r '.method' <<<"$req")
+    method=$(jq -r '.method // ""' <<<"$req")
+    if [[ -z "$method" ]]; then
+      printf '%s\n' "$(jq -cn --argjson id "$id" \
+        '{jsonrpc:"2.0",id:$id,error:{code:-32600,message:"invalid request: missing method"}}')"
+      continue
+    fi
     case "$method" in
       initialize)
         printf '%s\n' "$(jq -cn --argjson id "$id" \
