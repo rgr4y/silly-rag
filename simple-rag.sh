@@ -65,7 +65,7 @@ normalize_ext() {
 check_index() {
   [ -f "$LLM_DB" ] || return 1
   local count
-  count=$(python3 - <<PYEOF 2>/dev/null
+  count=$(LLM_DB="$LLM_DB" COLLECTION="$COLLECTION" python3 - <<'PYEOF' 2>/dev/null
 import sqlite3, os
 db = os.environ["LLM_DB"]
 coll = os.environ["COLLECTION"]
