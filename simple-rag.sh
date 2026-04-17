@@ -42,7 +42,22 @@ SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are a codebase expert for the repo at $REPO.
 
 Do NOT begin answers with meta-phrases like \"Based on the retrieved context\", \"According to the context\", \"The context shows\", \"From the provided code\", etc. Just answer directly.}"
 
-# ---------- dep checks ----------
+# ---------- early help bail (before dep checks) ----------
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help|help)
+      # minimal inline help — avoid dep on helpers not yet defined
+      cat <<EOF
+usage: $0 [--ext EXT]... [command] [args]
+  commands: index | ask <q> | similar <q> | reset | mcp | help
+  no command: chat loop (prompts to index if needed)
+  flags: --ext .rb (repeatable)
+  env: REPO COLLECTION EMBED_MODEL CHAT_MODEL TOP_K CHUNK_CHARS BATCH_SIZE EXTS OPENAI_BASE_URL
+EOF
+      exit 0 ;;
+  esac
+done
+
 # ---------- dep checks ----------
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || {
