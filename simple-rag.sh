@@ -204,6 +204,7 @@ do_index() {
     --attach chunks "$CHUNK_DB" \
     --batch-size "$BATCH_SIZE" \
     --store
+  rm -f "$CHUNK_DB"
   echo "done."
 }
 
