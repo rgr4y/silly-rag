@@ -43,21 +43,63 @@ SYSTEM_PROMPT="${SYSTEM_PROMPT:-You are a codebase expert for the repo at $REPO.
 Do NOT begin answers with meta-phrases like \"Based on the retrieved context\", \"According to the context\", \"The context shows\", \"From the provided code\", etc. Just answer directly.}"
 
 # ---------- dep checks ----------
-command -v llm >/dev/null 2>&1 || {
-  echo "error: 'llm' not found in PATH. Install: pipx install llm" >&2
-  exit 127
+# ---------- dep checks ----------
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "error: '$1' not found. $2" >&2; exit 127
+  }
 }
-command -v python3 >/dev/null 2>&1 || {
-  echo "error: 'python3' not found in PATH" >&2
-  exit 127
-}
+
+need_cmd llm  "Install: pipx install llm"
+need_cmd python3 ""
 
 echo "using chat: $CHAT_MODEL  embed: $EMBED_MODEL  @ $OPENAI_BASE_URL" >&2
 
+# ---------- helpers ----------
+need_query() { [ -n "${1:-}" ] || { echo "usage: $0 $2 <query>" >&2; exit 1; }; }
+
+normalize_ext() {
+  [[ "$1" == .* ]] && echo "$1" || echo ".$1"
+}
+
+check_index() {
+  [ -f "$LLM_DB" ] || return 1
+  local count
+  count=$(python3 - <<PYEOF 2>/dev/null
+import sqlite3, os
+db = os.environ["LLM_DB"]
+coll = os.environ["COLLECTION"]
+try:
+    c = sqlite3.connect(db)
+    n = c.execute(
+        "SELECT COUNT(*) FROM embeddings e JOIN collections co ON e.collection_id=co.id WHERE co.name=?",
+        (coll,)
+    ).fetchone()[0]
+    print(n)
+except Exception:
+    print(0)
+PYEOF
+)
+  [ "${count:-0}" -gt 0 ]
+}
+
+confirm() {
+  local prompt="$1"
+  local reply
+  read -rp "$prompt " reply </dev/tty
+  [[ "${reply:-y}" =~ ^[Yy]$ ]]
+}
+
+do_chat_loop() {
+  echo "Chatting with '$COLLECTION'. Empty line or ctrl-D to quit." >&2
+  while IFS= read -rp "> " q </dev/tty; do
+    [[ -z "$q" ]] && break
+    do_ask "$q"
+  done
+}
+
 CHUNK_DB="$REPO/.rag-chunks.db"
 LLM_DB="$(llm collections path 2>/dev/null || echo "$HOME/Library/Application Support/io.datasette.llm/embeddings.db")"
-
-need_query() { [ -n "${1:-}" ] || { echo "usage: $0 $2 <query>" >&2; exit 1; }; }
 
 py() { REPO="$REPO" CHUNK_DB="$CHUNK_DB" LLM_DB="$LLM_DB" COLLECTION="$COLLECTION" \
        CHUNK_CHARS="$CHUNK_CHARS" OVERLAP="$OVERLAP" EXTS="$EXTS" python3 "$@"; }
