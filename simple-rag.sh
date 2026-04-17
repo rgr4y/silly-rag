@@ -252,6 +252,80 @@ do_reset() {
   echo "wiped $CHUNK_DB and collection '$COLLECTION'"
 }
 
+do_mcp() {
+  need_cmd jq "Install: brew install jq"
+  local req id method
+  mcp_result() { printf '%s\n' "$(jq -cn --argjson id "$1" --arg text "$2" \
+    '{jsonrpc:"2.0",id:$id,result:{content:[{type:"text",text:$text}]}}')" ; }
+  mcp_error() { printf '%s\n' "$(jq -cn --argjson id "$1" --arg msg "$2" \
+    '{jsonrpc:"2.0",id:$id,error:{code:-32000,message:$msg}}')" ; }
+  mcp_notify() { printf '%s\n' "$(jq -cn --arg method "$1" --argjson params "$2" \
+    '{jsonrpc:"2.0",method:$method,params:$params}')" ; }
+
+  mcp_notify "notifications/initialized" '{}'
+
+  local tools
+  tools=$(jq -cn '[
+    {name:"ask",      description:"Query the indexed codebase using RAG",
+     inputSchema:{type:"object",properties:{query:{type:"string",description:"Question to ask"}},required:["query"]}},
+    {name:"index",    description:"Chunk and embed the repo into the collection",
+     inputSchema:{type:"object",properties:{}}},
+    {name:"similar",  description:"Find similar chunks to a query string",
+     inputSchema:{type:"object",properties:{query:{type:"string"}},required:["query"]}},
+    {name:"reset",    description:"Wipe the collection and chunk db",
+     inputSchema:{type:"object",properties:{}}}
+  ]')
+
+  while IFS= read -r req; do
+    [[ -z "$req" ]] && continue
+    id=$(jq -r '.id // "null"' <<<"$req")
+    method=$(jq -r '.method' <<<"$req")
+    case "$method" in
+      initialize)
+        printf '%s\n' "$(jq -cn --argjson id "$id" \
+          '{jsonrpc:"2.0",id:$id,result:{protocolVersion:"2024-11-05",
+            capabilities:{tools:{}},
+            serverInfo:{name:"simple-rag",version:"1.0.0"}}}')"
+        ;;
+      tools/list)
+        printf '%s\n' "$(jq -cn --argjson id "$id" --argjson tools "$tools" \
+          '{jsonrpc:"2.0",id:$id,result:{tools:$tools}}')"
+        ;;
+      tools/call)
+        local name args_json out
+        name=$(jq -r '.params.name' <<<"$req")
+        args_json=$(jq -c '.params.arguments // {}' <<<"$req")
+        case "$name" in
+          ask)
+            local q; q=$(jq -r '.query' <<<"$args_json")
+            out=$(do_ask "$q" 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
+            ;;
+          index)
+            out=$(do_index 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
+            ;;
+          similar)
+            local q; q=$(jq -r '.query' <<<"$args_json")
+            out=$(do_similar "$q" 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
+            ;;
+          reset)
+            out=$(do_reset 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
+            ;;
+          *)
+            mcp_error "$id" "unknown tool: $name"
+            ;;
+        esac
+        ;;
+      notifications/*|ping)
+        # no response needed
+        ;;
+      *)
+        printf '%s\n' "$(jq -cn --argjson id "$id" \
+          '{jsonrpc:"2.0",id:$id,error:{code:-32601,message:"method not found"}}')"
+        ;;
+    esac
+  done
+}
+
 # ---------- dispatch ----------
 extra_exts=()
 args=()
@@ -275,6 +349,7 @@ case "$cmd" in
   similar) do_similar "${*:-}" ;;
   ask)     do_ask "${*:-}" ;;
   reset)   do_reset ;;
+  mcp)     do_mcp ;;
   "")
     if check_index; then
       do_chat_loop
