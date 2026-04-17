@@ -50,8 +50,21 @@ need_cmd() {
   }
 }
 
-need_cmd llm  "Install: pipx install llm"
 need_cmd python3 ""
+
+if ! command -v llm >/dev/null 2>&1; then
+  echo "'llm' not found, attempting install..." >&2
+  if command -v pipx >/dev/null 2>&1; then
+    pipx install llm >&2
+  elif command -v brew >/dev/null 2>&1; then
+    brew install llm >&2
+  elif command -v pip3 >/dev/null 2>&1; then
+    pip3 install --user llm >&2
+  else
+    echo "error: need pipx/brew/pip3 to install llm" >&2; exit 127
+  fi
+  command -v llm >/dev/null 2>&1 || { echo "error: llm install failed" >&2; exit 127; }
+fi
 
 echo "using chat: $CHAT_MODEL  embed: $EMBED_MODEL  @ $OPENAI_BASE_URL" >&2
 
