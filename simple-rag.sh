@@ -266,13 +266,11 @@ do_mcp() {
 
   local tools
   tools=$(jq -cn '[
-    {name:"ask",      description:"Query the indexed codebase using RAG",
-     inputSchema:{type:"object",properties:{query:{type:"string",description:"Question to ask"}},required:["query"]}},
-    {name:"index",    description:"Chunk and embed the repo into the collection",
+    {name:"index",  description:"Chunk and embed the repo into the vector collection",
      inputSchema:{type:"object",properties:{}}},
-    {name:"similar",  description:"Find similar chunks to a query string",
-     inputSchema:{type:"object",properties:{query:{type:"string"}},required:["query"]}},
-    {name:"reset",    description:"Wipe the collection and chunk db",
+    {name:"search", description:"Semantic search: returns top-k relevant chunks from the indexed codebase",
+     inputSchema:{type:"object",properties:{query:{type:"string",description:"Search query"}},required:["query"]}},
+    {name:"reset",  description:"Wipe the collection and chunk db",
      inputSchema:{type:"object",properties:{}}}
   ]')
 
@@ -296,14 +294,10 @@ do_mcp() {
         name=$(jq -r '.params.name' <<<"$req")
         args_json=$(jq -c '.params.arguments // {}' <<<"$req")
         case "$name" in
-          ask)
-            local q; q=$(jq -r '.query' <<<"$args_json")
-            out=$(do_ask "$q" 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
-            ;;
           index)
             out=$(do_index 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
             ;;
-          similar)
+          search)
             local q; q=$(jq -r '.query' <<<"$args_json")
             out=$(do_similar "$q" 2>&1) && mcp_result "$id" "$out" || mcp_error "$id" "$out"
             ;;
