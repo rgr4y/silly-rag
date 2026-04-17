@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# pdf2txt — extract text from PDFs in cwd (or given dir). Parallel. OCR fallback for scans.
+#
+# Usage:
+#   pdf2txt                    # process *.pdf in cwd
+#   pdf2txt /path/to/dir       # process *.pdf in that dir
+#   pdf2txt -o                 # also OCR empty results (needs ocrmypdf)
+#   pdf2txt -l                 # preserve layout (columns/tables)
+#   pdf2txt -j N               # N parallel jobs (default: all cores)
+#
+# Deps: pdftotext (poppler), qpdf, parallel. Optional: ocrmypdf for scans.
+
+set -euo pipefail
+
+OCR_FALLBACK=0
+LAYOUT=""
+JOBS=""
+while getopts "olj:h" opt; do
+  case $opt in
+    o) OCR_FALLBACK=1 ;;
+    l) LAYOUT="-layout" ;;
+    j) JOBS="-j $OPTARG" ;;
+    h) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+# ---------- extractor ----------
+extract_one() {
+  local pdf="$1"
+  local base="${pdf%.pdf}"
+  local out="${base}.txt"
+
+  # 1. pdftotext (primary)
+  if pdftotext $LAYOUT "$pdf" "$out" 2>/dev/null && [ -s "$out" ]; then
+    return 0
+  fi
+
+  # 2. mutool
+  if command -v mutool >/dev/null 2>&1; then
+    mutool draw -F txt -o "$out" "$pdf" 2>/dev/null
+    [ -s "$out" ] && return 0
+  fi
+
+  # 3. pdfminer pdf2txt.py
+  if command -v pdf2txt.py >/dev/null 2>&1; then
+    pdf2txt.py ${LAYOUT:+-L} "$pdf" > "$out" 2>/dev/null
+    [ -s "$out" ] && return 0
+  fi
+
+  # 4. ocrmypdf sidecar (only if -o flag)
+  if [ "$OCR_FALLBACK" -eq 1 ] && command -v ocrmypdf >/dev/null 2>&1; then
+    ocrmypdf --sidecar "$out" --skip-text "$pdf" /dev/null 2>/dev/null
+    [ -s "$out" ] && return 0
+  fi
+
+  # 5. pdftoppm + tesseract (raw OCR last resort, only if -o flag)
+  if [ "$OCR_FALLBACK" -eq 1 ] && command -v pdftoppm >/dev/null 2>&1 && command -v tesseract >/dev/null 2>&1; then
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    pdftoppm -r 300 "$pdf" "$tmpdir/pg" 2>/dev/null
+    local combined=""
+    for pg in "$tmpdir"/pg*.ppm; do
+      [ -f "$pg" ] || continue
+      combined+="$(tesseract "$pg" stdout 2>/dev/null)"$'\n'
+    done
+    rm -rf "$tmpdir"
+    if [ -n "$combined" ]; then
+      printf '%s' "$combined" > "$out"
+      [ -s "$out" ] && return 0
+    fi
+  fi
+
+  echo "warn: could not extract text from $pdf" >&2
+  return 1
+}
+export -f extract_one
+export OCR_FALLBACK LAYOUT
+
+TARGET_DIR="${1:-$PWD}"
+cd "$TARGET_DIR" || { echo "no such dir: $TARGET_DIR" >&2; exit 1; }
+
+# dep checks
+for cmd in pdftotext qpdf parallel; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "error: '$cmd' not found. Install: brew install poppler qpdf parallel" >&2
+    exit 127
+  }
+done
+
+shopt -s nullglob
+pdfs=(*.pdf)
+[ ${#pdfs[@]} -eq 0 ] && { echo "no PDFs in $TARGET_DIR" >&2; exit 0; }
+
+echo "=== decrypting any encrypted PDFs ==="
+unlocked=()
+skipped=()
+for f in "${pdfs[@]}"; do
+  # unencrypted or already decryptable
+  if qpdf --decrypt --replace-input "$f" 2>/dev/null; then
+    unlocked+=("$f")
+  else
+    skipped+=("$f")
+  fi
+done
+if [ ${#skipped[@]} -gt 0 ]; then
+  echo "skipped ${#skipped[@]} password-protected PDF(s):"
+  printf '  %s\n' "${skipped[@]}"
+fi
+
+[ ${#unlocked[@]} -eq 0 ] && { echo "nothing to extract."; exit 0; }
+
+echo "=== extracting text (${#unlocked[@]} files) ==="
+# shellcheck disable=SC2086
+printf '%s\n' "${unlocked[@]}" | parallel $JOBS "pdftotext $LAYOUT {} {.}.txt"
+
+if [ "$OCR_FALLBACK" -eq 1 ]; then
+  command -v ocrmypdf >/dev/null 2>&1 || {
+    echo "warn: ocrmypdf not installed, skipping OCR fallback" >&2
+    exit 0
+  }
+  echo "=== OCR fallback for empty extractions ==="
+  empty=()
+  for t in *.txt; do
+    [ -s "$t" ] && continue
+    pdf="${t%.txt}.pdf"
+    [ -f "$pdf" ] && empty+=("$pdf")
+  done
+  if [ ${#empty[@]} -eq 0 ]; then
+    echo "all PDFs had text. no OCR needed."
+  else
+    echo "OCRing ${#empty[@]} scan(s)..."
+    # shellcheck disable=SC2086
+    parallel $JOBS 'ocrmypdf --sidecar {.}.txt --tagged-pdf-mode ignore --skip-text {} ocr_{} 2>&1 | tail -3' ::: "${empty[@]}"
+  fi
+fi
+
+echo "done. $(ls -1 *.txt 2>/dev/null | wc -l | tr -d ' ') .txt files in $TARGET_DIR"
