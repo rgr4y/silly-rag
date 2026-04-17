@@ -252,19 +252,40 @@ do_reset() {
 }
 
 # ---------- dispatch ----------
+extra_exts=()
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ext) shift; extra_exts+=("$(normalize_ext "$1")") ;;
+    --ext=*) extra_exts+=("$(normalize_ext "${1#--ext=}")") ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+set -- "${args[@]+"${args[@]}"}"
+
+if [[ ${#extra_exts[@]} -gt 0 ]]; then
+  EXTS="$EXTS ${extra_exts[*]}"
+fi
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   index)   do_index ;;
   similar) do_similar "${*:-}" ;;
   ask)     do_ask "${*:-}" ;;
   reset)   do_reset ;;
+  "")
+    if check_index; then
+      do_chat_loop
+    elif confirm "Index $REPO now? [Y/n]"; then
+      do_index && do_chat_loop
+    fi
+    ;;
   *)
-    cat >&2 <<EOF
-usage: $0 {index|ask <q>|similar <q>|reset}
-  REPO=$REPO
-  COLLECTION=$COLLECTION
-  EMBED_MODEL=$EMBED_MODEL  CHAT_MODEL=$CHAT_MODEL
-  TOP_K=$TOP_K  CHUNK_CHARS=$CHUNK_CHARS  BATCH_SIZE=$BATCH_SIZE
-EOF
-    exit 1 ;;
+    if check_index; then
+      do_ask "$cmd ${*:-}"
+    elif confirm "No index found. Index $REPO first? [Y/n]"; then
+      do_index && do_ask "$cmd ${*:-}"
+    fi
+    ;;
 esac
