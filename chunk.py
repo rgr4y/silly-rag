@@ -301,9 +301,9 @@ def chunk_vue(text: str, rel: str, budget: int) -> list[tuple[str, str]]:
     return out
 
 
-# -- PDF extraction (delegates to simple_rag.pdf) --
+# -- PDF extraction (delegates to silly_rag.pdf) --
 def _extract_pdf(pdf_path: pathlib.Path, repo: pathlib.Path) -> str | None:
-    from simple_rag.pdf import extract_text
+    from silly_rag.pdf import extract_text
     try:
         return extract_text(pdf_path)
     except Exception as exc:

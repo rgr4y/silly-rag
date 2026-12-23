@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from openai import OpenAI
 
-from simple_rag.config import db_path as default_db_path
+from silly_rag.config import db_path as default_db_path
 
 try:
     import numpy as np

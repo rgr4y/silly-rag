@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# simple-rag.sh — chunk + embed a codebase into an llm collection, query it.
+# silly-rag.sh — chunk + embed a codebase into an llm collection, query it.
 
 # Usage:
-#   REPO=~/ws/myproj COLLECTION=myproj ./simple-rag.sh index
-#   ./simple-rag.sh ask "how does auth work"
-#   ./simple-rag.sh similar "auth middleware"
-#   ./simple-rag.sh reset
+#   REPO=~/ws/myproj COLLECTION=myproj ./silly-rag.sh index
+#   ./silly-rag.sh ask "how does auth work"
+#   ./silly-rag.sh similar "auth middleware"
+#   ./silly-rag.sh reset
 #
-# Optional Bash settings: ~/.config/simple-rag/config.env
+# Optional Bash settings: ~/.config/silly-rag/config.env
 # Environment:
 #   REPO            root dir to index (default: cwd)
 #   COLLECTION      llm collection name (default: basename of REPO)
@@ -25,7 +25,11 @@
 #   PDF2TXT         optional override for the PDF helper
 
 set -euo pipefail
-config_file="${XDG_CONFIG_HOME:-$HOME/.config}/simple-rag/config.env"
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/silly-rag/config.env"
+legacy_config="${XDG_CONFIG_HOME:-$HOME/.config}/simple-rag/config.env"
+if [[ ! -e "$config_file" && -f "$legacy_config" ]]; then
+  config_file="$legacy_config"
+fi
 if [[ -f "$config_file" ]]; then
   # shellcheck source=/dev/null
   source "$config_file"
@@ -52,8 +56,8 @@ CHUNK_CHARS="${CHUNK_CHARS:-6000}"
 OVERLAP="${OVERLAP:-400}"
 TOP_K="${TOP_K:-8}"
 BATCH_SIZE="${BATCH_SIZE:-50}"
-if [[ -x "$SCRIPT_DIR/../libexec/simple-rag/pdf2txt" ]]; then
-  PDF2TXT="${PDF2TXT:-$SCRIPT_DIR/../libexec/simple-rag/pdf2txt}"
+if [[ -x "$SCRIPT_DIR/../libexec/silly-rag/pdf2txt" ]]; then
+  PDF2TXT="${PDF2TXT:-$SCRIPT_DIR/../libexec/silly-rag/pdf2txt}"
 else
   PDF2TXT="${PDF2TXT:-$SCRIPT_DIR/pdf2txt}"
 fi
@@ -80,7 +84,7 @@ for arg in "$@"; do
       # minimal inline help — avoid dep on helpers not yet defined
       cat <<EOF
 usage: $0 [-c collection] [--ext EXT]... [command] [args]
-  config: ${XDG_CONFIG_HOME:-$HOME/.config}/simple-rag/config.env
+  config: $config_file
   commands: index | ask <q> | similar <q> | reset | mcp [collection] | help
   no command: chat loop (prompts to index if needed)
   flags: -c name (collection), --ext .rb (repeatable)
@@ -228,7 +232,7 @@ def extract_pdf_text(pdf_path):
     print(f"  warn: pdf2txt helper not found at {pdf2txt}", file=sys.stderr)
     return None
 
-  with tempfile.TemporaryDirectory(prefix="simple-rag-pdf-") as tmpdir:
+  with tempfile.TemporaryDirectory(prefix="silly-rag-pdf-") as tmpdir:
     tmpdir_path = pathlib.Path(tmpdir)
     staged_pdf = tmpdir_path / pdf_path.name
     staged_txt = staged_pdf.with_suffix(".txt")
@@ -513,7 +517,7 @@ do_mcp() {
         printf '%s\n' "$(jq -cn --argjson id "$id" \
           '{jsonrpc:"2.0",id:$id,result:{protocolVersion:"2024-11-05",
             capabilities:{tools:{}},
-            serverInfo:{name:"simple-rag",version:"1.0.0"}}}')"
+            serverInfo:{name:"silly-rag",version:"1.0.0"}}}')"
         ;;
       tools/list)
         printf '%s\n' "$(jq -cn --argjson id "$id" --argjson tools "$tools" \

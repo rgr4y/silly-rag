@@ -1,3 +1,3 @@
-from simple_rag.cli import main
+from silly_rag.cli import main
 
 main()

@@ -22,7 +22,9 @@ def load_settings() -> dict[str, str]:
     """Read the same trusted Bash config as rag, including conditional defaults."""
     settings = dict(os.environ)
     root = Path(settings.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    path = root / "simple-rag" / "config.env"
+    path = root / "silly-rag" / "config.env"
+    if not path.exists():
+        path = root / "simple-rag" / "config.env"
     if not path.is_file():
         return settings
 
@@ -44,7 +46,7 @@ def load_settings() -> dict[str, str]:
     '''
     try:
         result = subprocess.run(
-            ["bash", "-c", script, "simple-rag", str(path), *names],
+            ["bash", "-c", script, "silly-rag", str(path), *names],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
         )
     except (OSError, subprocess.CalledProcessError):

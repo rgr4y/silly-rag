@@ -4,6 +4,7 @@ __pycache__/
 dist/
 build/
 .simple-rag.db
+.silly-rag.db
 .rag-chunks.db
 .venv/
 .DS_Store

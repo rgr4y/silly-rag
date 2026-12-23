@@ -6,16 +6,16 @@ Search a local codebase or ask questions about it from the command line. The Pyt
 
 Install with Python 3.10 or newer using `python -m pip install silly-rag`. For a local checkout, use `python -m pip install -e .`. The optional `fast` extra enables NumPy.
 
-Set `OPENAI_API_KEY` in your environment or create a private Bash settings file at `~/.config/simple-rag/config.env`. If `XDG_CONFIG_HOME` is set, the file lives under that directory instead. Only use a file you trust. Both CLIs execute it as Bash.
+Set `OPENAI_API_KEY` in your environment or create a private Bash settings file at `~/.config/silly-rag/config.env`. If `XDG_CONFIG_HOME` is set, the file lives under that directory instead. Only use a file you trust. Both CLIs execute it as Bash. They also read the previous `~/.config/simple-rag/config.env` when the new file is absent.
 
 ```bash
-simple-rag index
-simple-rag search "authentication"
-simple-rag ask "How does authentication work?"
-simple-rag mcp
+silly-rag index
+silly-rag search "authentication"
+silly-rag ask "How does authentication work?"
+silly-rag mcp
 ```
 
-Run these commands inside the repository you want to search. The short alias is `srag`. For optional PDF extraction, install Poppler and use `pdf2txt --help`.
+Run these commands inside the repository you want to search. The short alias is `srag`. The earlier `simple-rag` command remains available. For optional PDF extraction, install Poppler and use `pdf2txt --help`.
 
 Chat and embeddings default to the OpenAI API. Set `OPENAI_BASE_URL` and `CHAT_MODEL` to customize chat. Use `EMBED_BASE_URL`, `EMBED_API_KEY` and `EMBED_MODEL` for a separate embedding service. Indexing sends source text to the embedding service. Answers send retrieved excerpts to the chat service.
 

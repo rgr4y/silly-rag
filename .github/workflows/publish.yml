@@ -1,4 +1,4 @@
-# PyPI trusted publisher: rgr4y/simple-rag, publish.yml, environment pypi.
+# PyPI trusted publisher: rgr4y/silly-rag, publish.yml, environment pypi.
 # Push a v<version> tag matching pyproject.toml to publish and create a release.
 name: publish
 
@@ -44,17 +44,18 @@ jobs:
           cd "$RUNNER_TEMP"
           python - <<'PYTHON'
           import os
-          import simple_rag
-          from simple_rag.pdf import SWIFT_SRC
+          import silly_rag
+          from silly_rag.pdf import SWIFT_SRC
           from tree_sitter_language_pack import get_parser
 
-          assert "v" + simple_rag.__version__ == os.environ["GITHUB_REF_NAME"]
+          assert "v" + silly_rag.__version__ == os.environ["GITHUB_REF_NAME"]
           assert SWIFT_SRC.is_file()
           PYTHON
+          silly-rag --help
           simple-rag --help
           srag --help
           pdf2txt --help
-          python -m simple_rag --help
+          python -m silly_rag --help
       - uses: actions/upload-artifact@v7
         with:
           name: dist

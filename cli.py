@@ -22,10 +22,10 @@ signal.signal(signal.SIGINT, _sigint_handler)
 
 from openai import OpenAI
 
-from simple_rag.chunk import chunk_repo, EXT_LANG, PROSE_EXTS
-from simple_rag.config import db_path as default_db_path
-from simple_rag.config import load_settings, resolve_api_settings
-from simple_rag.store import Store
+from silly_rag.chunk import chunk_repo, EXT_LANG, PROSE_EXTS
+from silly_rag.config import db_path as default_db_path
+from silly_rag.config import load_settings, resolve_api_settings
+from silly_rag.store import Store
 
 DEFAULT_EXTS = (
     ".php .js .vue .ts .tsx .jsx .py .rs .md .txt .pdf "
@@ -46,7 +46,7 @@ Do NOT begin answers with meta-phrases like "Based on the retrieved context", \
 
 
 def _missing_key(args, name: str) -> None:
-    message = f"Set {name} in the environment or simple-rag/config.env."
+    message = f"Set {name} in the environment or silly-rag/config.env."
     if args.mcp_mode:
         raise ValueError(message)
     raise SystemExit(message)
@@ -342,7 +342,7 @@ def cmd_mcp(args):
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "simple-rag", "version": "3.0.0"},
+                    "serverInfo": {"name": "silly-rag", "version": "3.0.0"},
                 },
             }), flush=True)
         elif method == "tools/list":
@@ -405,7 +405,7 @@ def cmd_mcp(args):
 def main():
     settings = load_settings()
     parser = argparse.ArgumentParser(
-        prog="simple-rag",
+        prog="silly-rag",
         description="AST-aware code chunker + RAG for codebases",
     )
     parser.add_argument("-c", "--collection", default=settings.get("COLLECTION"),

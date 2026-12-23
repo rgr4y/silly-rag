@@ -9,7 +9,7 @@ Extraction chain (first success wins):
   6. macOS VisionKit OCR (auto on macOS when text extraction yields nothing)
 
 VisionKit: compiles a small Swift binary on first use (~3s), cached at
-~/.cache/simple-rag/visionkit_ocr. Uses Vision framework's
+~/.cache/silly-rag/visionkit_ocr. Uses Vision framework's
 VNRecognizeTextRequest — accurate, language-corrected, no tesseract needed.
 """
 
@@ -25,7 +25,7 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-VISIONKIT_BINARY_DIR = Path.home() / ".cache" / "simple-rag"
+VISIONKIT_BINARY_DIR = Path.home() / ".cache" / "silly-rag"
 VISIONKIT_BINARY = VISIONKIT_BINARY_DIR / "visionkit_ocr"
 SWIFT_SRC = Path(__file__).parent / "visionkit_ocr.swift"
 

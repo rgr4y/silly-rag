@@ -17,21 +17,26 @@ dependencies = [
     "tree-sitter-language-pack>=1.6.2,<2",
 ]
 
+[project.urls]
+Repository = "https://github.com/rgr4y/silly-rag"
+Issues = "https://github.com/rgr4y/silly-rag/issues"
+
 [project.optional-dependencies]
 fast = ["numpy"]
 
 [project.scripts]
-simple-rag = "simple_rag.cli:main"
-srag = "simple_rag.cli:main"
-pdf2txt = "simple_rag.pdf:main"
+silly-rag = "silly_rag.cli:main"
+simple-rag = "silly_rag.cli:main"
+srag = "silly_rag.cli:main"
+pdf2txt = "silly_rag.pdf:main"
 
 [tool.setuptools]
-packages = ["simple_rag"]
-package-dir = {simple_rag = "."}
+packages = ["silly_rag"]
+package-dir = {silly_rag = "."}
 include-package-data = false
 
 [tool.setuptools.package-data]
-simple_rag = ["*.swift"]
+silly_rag = ["*.swift"]
 
 [build-system]
 requires = ["setuptools>=68"]
