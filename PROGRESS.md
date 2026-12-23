@@ -74,3 +74,24 @@
 **Follow-up**
 - Prefer scoping per query over a global demotion. Let MCP `search` and `ask` accept optional `only` and `boost` arguments, so the calling agent chooses code or docs per question.
 - Judge 8B on doc questions with a full OpenRouter index: `EMBED_PROVIDER=nebius`, a new collection, a temporary DB.
+
+## 2026-12-23 — Full 8B index, query strategies, dual Qwen3 instructions
+
+**Outcome**
+- Qwen3 Embedding queries now send two instructed inputs (source code, documentation) in one embedding request. `similar` accepts several query vectors and ranks each chunk by its best cosine. No reindex; collections and the packed format are unchanged. Other models still send the raw query.
+- `EMBED_CONCURRENCY` (previous commit) made a full OpenRouter 8B index practical: PrimeIntellect, concurrency 4, batch 32, 25,358 chunks.
+
+**Verification**
+- Full 8B index on Chonk (`indexes/or8b-pi.db`, `results/strategies-or8b-pi/`), 12 code + 9 doc questions, file MRR:
+
+  | Strategy | All 21 | Code | Docs |
+  |---|---|---|---|
+  | Generic instruction | 0.620 | — | — |
+  | Code instruction | 0.665 | — | — |
+  | max(code, docs) instructions | 0.663 | 0.611 | 0.733 |
+  | Demote docs/tests −0.05 | 0.666 | — | — |
+  | Demote docs/tests −0.1 | 0.680 | — | 0.601 |
+
+  Dual instructions match the best single instruction overall without the doc-answer loss that demotion causes. Per-intent quotas gained nothing. 0.6B (`results/strategies-local06b/`): generic 0.446, dual 0.477 (docs 0.510 → 0.583, code flat).
+- Caveat: 21 questions; one question moves MRR by about 0.05.
+- 63 tests pass, also with NumPy blocked (1 skip). `ruff check .` and `git diff --check` are clean.
