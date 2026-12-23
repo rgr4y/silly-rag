@@ -8,6 +8,16 @@ Install with Python 3.10 or newer using `python -m pip install silly-rag`. For a
 
 Set `OPENAI_API_KEY` in your environment or create a private Bash settings file at `~/.config/silly-rag/config.env`. If `XDG_CONFIG_HOME` is set, the file lives under that directory instead. Only use a file you trust. Both CLIs execute it as Bash. They also read the previous `~/.config/simple-rag/config.env` when the new file is absent.
 
+To start from [config.env.example](https://github.com/rgr4y/silly-rag/blob/main/config.env.example), run these commands in a checkout. They preserve an existing config.
+
+```bash
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/silly-rag"
+mkdir -p "$config_dir"
+test -e "$config_dir/config.env" || install -m 600 config.env.example "$config_dir/config.env"
+```
+
+Set your API key in the private copy or export it in your shell. The example retrieves 12 chunks and uses a 1,800-character chunk budget. Reindex after changing chunk settings.
+
 ```bash
 silly-rag index
 silly-rag search "authentication"

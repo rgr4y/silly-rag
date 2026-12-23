@@ -22,6 +22,7 @@ signal.signal(signal.SIGINT, _sigint_handler)
 
 from openai import OpenAI
 
+from silly_rag import __version__
 from silly_rag.chunk import chunk_repo, EXT_LANG, PROSE_EXTS
 from silly_rag.config import db_path as default_db_path
 from silly_rag.config import load_settings, resolve_api_settings
@@ -342,7 +343,7 @@ def cmd_mcp(args):
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "silly-rag", "version": "3.0.0"},
+                    "serverInfo": {"name": "silly-rag", "version": __version__},
                 },
             }), flush=True)
         elif method == "tools/list":
