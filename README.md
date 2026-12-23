@@ -1,10 +1,10 @@
-# simple-rag
+# silly-rag
 
 Search a local codebase or ask questions about it from the command line. The Python CLI uses Tree-sitter for syntax-aware chunks and stores embeddings in SQLite. It also provides an MCP server over standard input and output.
 
 ## Python CLI
 
-Install with Python 3.10 or newer using `python -m pip install simple-rag`. For a local checkout, use `python -m pip install -e .`. The optional `fast` extra enables NumPy.
+Install with Python 3.10 or newer using `python -m pip install silly-rag`. For a local checkout, use `python -m pip install -e .`. The optional `fast` extra enables NumPy.
 
 Set `OPENAI_API_KEY` in your environment or create a private Bash settings file at `~/.config/simple-rag/config.env`. If `XDG_CONFIG_HOME` is set, the file lives under that directory instead. Only use a file you trust. Both CLIs execute it as Bash.
 
