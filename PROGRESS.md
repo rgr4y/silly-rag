@@ -40,3 +40,4 @@
 - `python3 -m unittest discover -s tests`: 55 passed (new `tests/test_mcp.py`: stdio banner/ping, HTTP initialize/notification/tools/call/Origin/405, port-in-use error). `ruff check .` and `git diff --check` clean.
 - CLI smoke test: `--port 0` banner, stdio initialize, bad `MCP_PORT` error.
 - Not tested against a real MCP client (Claude Code `--transport http`).
+- Makefile: `install` now runs `install-bash` (previous behavior) and `install-py` (`$(PYTHON) -m pip install --upgrade ".[fast]"`, `PYTHON ?= python3`). `make bump [PART=patch|minor|major]` runs `scripts/bump_version.py`, which updates both version strings and fails if they disagree. Bump tested on a copy (patch/minor/major/invalid); `install-py` tested into a temp venv. The live `~/.local/bin/srag` was not reinstalled. `scripts/` is not in the wheel.

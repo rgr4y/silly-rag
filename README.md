@@ -84,4 +84,4 @@ It embeds every question once, ranks the full collection and reports each expect
 
 ## Bash CLI
 
-From a Git checkout, run `make install` to copy the standalone Bash CLI to `~/.local/bin/rag` and install its PDF helper. Bash uses a separate index from Python.
+From a Git checkout, `make install` copies the standalone Bash CLI to `~/.local/bin/rag`, installs its PDF helper, and installs the Python CLI with `python3 -m pip`. Use `make install-bash` or `make install-py` for one of them, and `PYTHON=...` to choose the interpreter. `make bump` raises the patch version in `pyproject.toml` and `__init__.py`; pass `PART=minor` or `PART=major` for the others. Bash uses a separate index from Python.
