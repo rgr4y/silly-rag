@@ -27,3 +27,16 @@
 - All 12 questions target code. Before shipping a default `PATH_BOOST`, add questions whose answers live in `docs/` and measure the regression.
 - FTS5 + reciprocal rank fusion remain unproven. The evidence so far is one lexical miss ("what 2fa methods work?"). Measure it with `srag eval` before building it.
 - The active `~/.local/srag` collection has not been reindexed or changed.
+
+## 2026-12-23 — MCP HTTP transport and startup banner (3.1.0)
+
+**Outcome**
+- Branch `feat/mcp-http`. `srag mcp` writes `silly-rag <version> · MCP on stdio|listening on http://host:port/mcp · collection '<name>'` to stderr on startup.
+- New opt-in stateless Streamable HTTP transport: `srag mcp [collection] --port N [--host H]`, or `MCP_PORT`/`MCP_HOST` in config.env. `--stdio` overrides a configured port. Port 0 picks a free port. JSON responses only (no SSE). Notifications get 202, GET/DELETE get 405, batches 400, non-local `Origin` 403. No auth, binds 127.0.0.1 by default.
+- MCP handling refactored into one `handle(req)` shared by both transports. `initialize` now echoes the client's protocol version when supported (2024-11-05 … 2025-11-25) instead of always 2024-11-05. `ping` now returns `{}`; it previously sent no response.
+- Version 3.0.2 → 3.1.0.
+
+**Verification**
+- `python3 -m unittest discover -s tests`: 55 passed (new `tests/test_mcp.py`: stdio banner/ping, HTTP initialize/notification/tools/call/Origin/405, port-in-use error). `ruff check .` and `git diff --check` clean.
+- CLI smoke test: `--port 0` banner, stdio initialize, bad `MCP_PORT` error.
+- Not tested against a real MCP client (Claude Code `--transport http`).

@@ -34,7 +34,7 @@ def load_settings() -> dict[str, str]:
         "EXCLUDE", "PATH_BOOST",
         "REPO", "COLLECTION", "EXTS", "CHUNK_CHARS", "OVERLAP",
         "PROSE_OVERLAP", "TOP_K", "BATCH_SIZE", "USE_AST", "SRAG_DB",
-        "ANSI_OUT", "SYSTEM_PROMPT", "MCP_TIMEOUT",
+        "ANSI_OUT", "SYSTEM_PROMPT", "MCP_TIMEOUT", "MCP_PORT", "MCP_HOST",
     )
     # Only copy recognized values out of Bash. Never put keys in process arguments.
     script = r'''

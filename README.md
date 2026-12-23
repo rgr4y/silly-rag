@@ -29,6 +29,15 @@ Run these commands inside the repository you want to search. The short alias is 
 
 Chat and embeddings default to the OpenAI API. Set `OPENAI_BASE_URL` and `CHAT_MODEL` to customize chat. Use `EMBED_BASE_URL`, `EMBED_API_KEY` and `EMBED_MODEL` for a separate embedding service. Indexing sends source text to the embedding service. Answers send retrieved excerpts to the chat service.
 
+### MCP server
+
+`srag mcp [collection]` serves `search` and `ask` over standard input and output. On startup it writes its version and transport to standard error. Pass `--port PORT`, or set `MCP_PORT` in `config.env`, to serve stateless Streamable HTTP at `http://127.0.0.1:PORT/mcp` instead. Port 0 picks a free port, and the banner shows which one. `--host` or `MCP_HOST` changes the bind address. The server has no authentication and rejects browser requests from non-local origins, so keep it on localhost. `--stdio` ignores `MCP_PORT`.
+
+```bash
+srag mcp --port 8765
+claude mcp add --transport http srag http://127.0.0.1:8765/mcp
+```
+
 ### Incremental indexing and search
 
 Run `srag index` again after editing the repository. It compares chunk text and IDs, embeds only new or changed chunks, and removes stale chunks from the selected collection. A successful scan defines the full collection, so narrowing `EXTS` also removes excluded files. Failed scans and incomplete embedding batches leave the earlier index available. A concurrent database update cancels publication. Retry the command in that case.
