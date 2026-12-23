@@ -44,8 +44,8 @@ class RetrievalTests(unittest.TestCase):
         self.api = api.start()
         self.addCleanup(api.stop)
         self.create = self.api.return_value.__enter__.return_value.embeddings.create
-        self.create.return_value = SimpleNamespace(
-            data=[SimpleNamespace(index=0, embedding=[1, 0])]
+        self.create.side_effect = lambda input, model: SimpleNamespace(
+            data=[SimpleNamespace(index=i, embedding=[1, 0]) for i in range(len(input))]
         )
 
     def run_cli(self, *args, stdin=""):
@@ -68,7 +68,8 @@ class RetrievalTests(unittest.TestCase):
                 report = json.loads(raw)
                 self.assertNotIn("private content", raw)
                 self.assertEqual(report["backend"], "numpy" if fast else "python")
-                self.assertEqual(report["prefix"], "qwen3")
+                self.assertEqual(report["prefix"], "qwen3-dual")
+                self.assertEqual(report["query_vectors"], 2)
                 self.assertEqual(report["dimensions"], 2)
                 self.assertEqual(report["chunks"], 5)
                 self.assertEqual(report["examined"], 5)
@@ -84,9 +85,13 @@ class RetrievalTests(unittest.TestCase):
                 self.api.assert_called_once()
                 self.assertEqual(self.api.call_args.args[1], "embedding")
                 self.create.assert_called_once()
-                query = self.create.call_args.kwargs["input"][0]
-                self.assertTrue(query.startswith("Instruct: "))
-                self.assertTrue(query.endswith("\nQuery: find orders"))
+                queries = self.create.call_args.kwargs["input"]
+                self.assertEqual(len(queries), 2)
+                self.assertIn("source code", queries[0])
+                self.assertIn("documentation", queries[1])
+                for query in queries:
+                    self.assertTrue(query.startswith("Instruct: "))
+                    self.assertTrue(query.endswith("\nQuery: find orders"))
 
     def test_default_and_capped_search_preserve_rank_and_return_content(self):
         def keys(*args):
@@ -137,11 +142,10 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("Instruct:", self.create.call_args.kwargs["input"][0])
 
     def test_qwen_formats_only_queries(self):
-        self.assertEqual(
-            cli._query_input("Qwen/Qwen3-Embedding-4B", "question")[0], "qwen3"
-        )
+        prefix, texts = cli._query_input("Qwen/Qwen3-Embedding-4B", "question")
+        self.assertEqual((prefix, len(texts)), ("qwen3-dual", 2))
         for model in ("text-embedding-3-small", "unknown"):
-            self.assertEqual(cli._query_input(model, "question"), ("raw", "question"))
+            self.assertEqual(cli._query_input(model, "question"), ("raw", ["question"]))
         (self.root / "sample.txt").write_text("source here")
         self.settings["COLLECTION"] = "new"
         with patch.object(cli, "_can_prompt_tty", return_value=False):

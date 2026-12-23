@@ -192,35 +192,41 @@ def _store(args) -> Store:
     return Store(args.db)
 
 
+# Qwen3 Embedding is instruction-aware. Two intents, scored by each chunk's best match, beat one
+# generic instruction on code and doc questions alike (see PROGRESS.md, 2026-12-23).
+QWEN3_INSTRUCTIONS = (
+    "Given a question about a software system, retrieve the source code that implements the answer",
+    "Given a question about a software system, retrieve the documentation passage that states the answer",
+)
+
+
 def _query_input(model, query):
+    """Return the query format label and the texts to embed for one query."""
     if "qwen3-embedding" in model.lower():
-        return "qwen3", (
-            "Instruct: Given a technical question, retrieve relevant code or passages "
-            "that answer it\nQuery: " + query
-        )
-    return "raw", query
+        return "qwen3-dual", [f"Instruct: {task}\nQuery: {query}" for task in QWEN3_INSTRUCTIONS]
+    return "raw", [query]
 
 
 def _search(args, query, stats=None):
     start = perf_counter()
     space = getattr(args, "embed_space", "")
     limit = getattr(args, "max_per_file", 0)
-    prefix, text = _query_input(args.embed_model, query)
+    prefix, texts = _query_input(args.embed_model, query)
     with closing(_store(args)) as store:
         dims = store.check_space(args.collection, args.embed_model, space)
         if dims is None:
             raise UserError(f"Collection {args.collection} not found. Run index first.")
         before_embed = perf_counter()
         with _api_client(args, "embedding") as client:
-            response = client.embeddings.create(input=[text], model=args.embed_model)
-            vector = next(checked_vectors(response, 1, dims))
+            response = client.embeddings.create(input=texts, model=args.embed_model)
+            vectors = list(checked_vectors(response, len(texts), dims))
         after_embed = perf_counter()
-        results = store.similar(args.collection, vector, args.top_k, model=args.embed_model,
+        results = store.similar(args.collection, vectors, args.top_k, model=args.embed_model,
                                 space=space, max_per_file=limit, stats=stats,
                                 rules=getattr(args, "path_rules", None))
     if stats is not None:
-        stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vector),
-                     space=document_space(space), prefix=prefix, top_k=args.top_k, max_per_file=limit,
+        stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vectors[0]),
+                     space=document_space(space), prefix=prefix, query_vectors=len(vectors), top_k=args.top_k, max_per_file=limit,
                      selected=len(results), embed_ms=round((after_embed-before_embed)*1000, 3),
                      total_ms=round((perf_counter()-start)*1000, 3))
     return results
@@ -288,13 +294,18 @@ def cmd_eval(args):
         if dims is None:
             raise UserError(f"Collection {args.collection} not found. Run index first.")
         total = store.count(args.collection)
-        texts = [_query_input(args.embed_model, case["query"])[1] for case in cases]
-        vectors = []
+        per_case = [_query_input(args.embed_model, case["query"])[1] for case in cases]
+        texts = [text for group in per_case for text in group]
+        flat = []
         with _api_client(args, "embedding") as client:
             for first in range(0, len(texts), args.batch_size):
                 batch = texts[first:first + args.batch_size]
                 response = client.embeddings.create(input=batch, model=args.embed_model)
-                vectors.extend(checked_vectors(response, len(batch), dims))
+                flat.extend(checked_vectors(response, len(batch), dims))
+        vectors, used = [], 0
+        for group in per_case:
+            vectors.append(flat[used:used + len(group)])
+            used += len(group)
         rows = []
         for case, vector in zip(cases, vectors, strict=True):
             ranking = store.similar(args.collection, vector, total, model=args.embed_model, space=space,
