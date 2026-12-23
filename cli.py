@@ -562,6 +562,70 @@ def cmd_mcp(args):
             return None, error[0]
         return result[0], None
 
+    def call_tool(req_id, params):
+        name = params.get("name")
+        q = (params.get("arguments") or {}).get("query", "")
+        if name == "search":
+            def do_search():
+                results = _search(args, q)
+                return "\n".join(json.dumps(r) for r in results)
+            fn = do_search
+        elif name == "ask":
+            def do_ask():
+                results = _search(args, q)
+                ctx = "\n".join(f"--- {r['id']} ---\n{r['content']}\n" for r in results)
+                system = args.system_prompt or DEFAULT_SYSTEM_PROMPT
+                with _api_client(args, "chat") as client:
+                    resp = client.chat.completions.create(
+                        model=args.chat_model,
+                        messages=[
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": f"<context>\n{ctx}\n</context>\n\nQuestion: {q}"},
+                        ],
+                    )
+                    return resp.choices[0].message.content
+            fn = do_ask
+        else:
+            return _error(req_id, f"unknown tool: {name}")
+        out, err = _run_with_timeout(fn, mcp_timeout)
+        if err:
+            return _error(req_id, f"{name} failed: {err}")
+        return _result(req_id, out)
+
+    def handle(req):
+        """Return the JSON-RPC response text, or None for notifications."""
+        if not isinstance(req, dict):
+            return _error(None, "invalid request", -32600)
+        req_id = req.get("id")
+        method = req.get("method", "")
+        if not method:
+            return _error(req_id, "invalid request: missing method", -32600)
+        if method.startswith("notifications/"):
+            return None
+        if method == "initialize":
+            requested = (req.get("params") or {}).get("protocolVersion")
+            version = requested if requested in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSIONS[-1]
+            return json.dumps({
+                "jsonrpc": "2.0", "id": req_id,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "silly-rag", "version": __version__},
+                },
+            })
+        if method == "ping":
+            return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        if method == "tools/list":
+            return json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
+        if method == "tools/call":
+            return call_tool(req_id, req.get("params") or {})
+        return _error(req_id, "method not found", -32601)
+
+    if args.mcp_port is not None:
+        _serve_mcp_http(args, handle)
+        return
+
+    print(f"silly-rag {__version__} · MCP on stdio · collection '{args.collection}'", file=sys.stderr)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -569,76 +633,88 @@ def cmd_mcp(args):
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
-            print(json.dumps({
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32700, "message": "parse error"},
-            }), flush=True)
+            print(_error(None, "parse error", -32700), flush=True)
             continue
+        response = handle(req)
+        if response is not None:
+            print(response, flush=True)
 
-        req_id = req.get("id")
-        method = req.get("method", "")
 
-        if not method:
-            print(_error(req_id, "invalid request: missing method", -32600), flush=True)
-            continue
+MCP_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+_LOCAL_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-        if method == "initialize":
-            print(json.dumps({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "silly-rag", "version": __version__},
-                },
-            }), flush=True)
-        elif method == "tools/list":
-            print(json.dumps({
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {"tools": tools},
-            }), flush=True)
-        elif method == "tools/call":
-            name = req.get("params", {}).get("name")
-            tool_args = req.get("params", {}).get("arguments", {})
-            q = tool_args.get("query", "")
 
-            if name == "search":
-                def do_search():
-                    results = _search(args, q)
-                    return "\n".join(json.dumps(r) for r in results)
+def _origin_allowed(origin):
+    """Reject browser requests from non-local pages (DNS rebinding)."""
+    if not origin:
+        return True
+    try:
+        return urlsplit(origin).hostname in _LOCAL_ORIGIN_HOSTS
+    except ValueError:
+        return False
 
-                out, err = _run_with_timeout(do_search, mcp_timeout)
-                if err:
-                    print(_error(req_id, f"search failed: {err}"), flush=True)
-                else:
-                    print(_result(req_id, out), flush=True)
 
-            elif name == "ask":
-                def do_ask():
-                    results = _search(args, q)
-                    ctx = "\n".join(f"--- {r['id']} ---\n{r['content']}\n" for r in results)
-                    system = args.system_prompt or DEFAULT_SYSTEM_PROMPT
-                    with _api_client(args, "chat") as client:
-                        resp = client.chat.completions.create(
-                            model=args.chat_model,
-                            messages=[
-                                {"role": "system", "content": system},
-                                {"role": "user", "content": f"<context>\n{ctx}\n</context>\n\nQuestion: {q}"},
-                            ],
-                        )
-                        return resp.choices[0].message.content
+def _serve_mcp_http(args, handle):
+    """Stateless Streamable HTTP: one JSON-RPC message per POST, JSON responses only."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-                out, err = _run_with_timeout(do_ask, mcp_timeout)
-                if err:
-                    print(_error(req_id, f"ask failed: {err}"), flush=True)
-                else:
-                    print(_result(req_id, out), flush=True)
-            else:
-                print(_error(req_id, f"unknown tool: {name}"), flush=True)
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
 
-        elif method.startswith("notifications/") or method == "ping":
-            pass
-        else:
-            print(_error(req_id, "method not found", -32601), flush=True)
+        def _send(self, status, body=None):
+            data = body.encode() if body else b""
+            self.send_response(status)
+            if data:
+                self.send_header("Content-Type", "application/json")
+            if status == 405:
+                self.send_header("Allow", "POST")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            if self.path.split("?", 1)[0] != "/mcp":
+                return self._send(404)
+            if not _origin_allowed(self.headers.get("Origin")):
+                return self._send(403, json.dumps({
+                    "jsonrpc": "2.0", "error": {"code": -32000, "message": "origin not allowed"}}))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length))
+            except (ValueError, json.JSONDecodeError):
+                return self._send(400, json.dumps({
+                    "jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}))
+            if isinstance(req, list):
+                return self._send(400, json.dumps({
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "batches are not supported"}}))
+            response = handle(req)
+            if response is None:
+                return self._send(202)
+            self._send(200, response)
+
+        def do_GET(self):
+            self._send(405)
+
+        do_DELETE = do_GET
+
+        def log_message(self, fmt, *a):
+            if args.verbose:
+                sys.stderr.write(f"mcp: {self.address_string()} {fmt % a}\n")
+
+    try:
+        server = ThreadingHTTPServer((args.mcp_host, args.mcp_port), Handler)
+    except OSError as exc:
+        raise UserError(f"Cannot listen on {args.mcp_host}:{args.mcp_port}: {exc.strerror or exc}") from None
+    server.daemon_threads = True
+    host, port = server.server_address[:2]
+    shown = f"[{host}]" if ":" in host else host
+    print(f"silly-rag {__version__} · MCP listening on http://{shown}:{port}/mcp · "
+          f"collection '{args.collection}'", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 def main():
@@ -705,8 +781,14 @@ def _main():
     p_ask.add_argument("query", nargs="?", default="")
     sub.add_parser("reset", help="Delete collection and embeddings")
     sub.add_parser("list", help="List all indexed collections")
-    p_mcp = sub.add_parser("mcp", help="Run as MCP server (stdio)")
+    p_mcp = sub.add_parser("mcp", help="Run as MCP server (stdio, or HTTP with --port)")
     p_mcp.add_argument("mcp_collection", nargs="?", default=None)
+    p_mcp.add_argument("-p", "--port", type=int, dest="mcp_port", default=argparse.SUPPRESS,
+                       help="Serve Streamable HTTP on PORT instead of stdio (MCP_PORT; 0 picks a free port)")
+    p_mcp.add_argument("--host", dest="mcp_host", default=argparse.SUPPRESS,
+                       help="HTTP bind address (MCP_HOST, default 127.0.0.1)")
+    p_mcp.add_argument("--stdio", action="store_const", const=None, dest="mcp_port",
+                       default=argparse.SUPPRESS, help="Use stdio even when MCP_PORT is set")
     p_chat = sub.add_parser("chat", help="Interactive chat loop")
     explain = sub.add_parser("explain", help="Show semantic ranking and timings without chat")
     explain.add_argument("query")
@@ -733,6 +815,15 @@ def _main():
     args.exclude = [*settings.get("EXCLUDE", "").split(), *args.exclude]
     resolve_api_settings(args, settings)
     args.mcp_timeout = int(settings.get("MCP_TIMEOUT", "120"))
+    if not hasattr(args, "mcp_port"):
+        try:
+            args.mcp_port = int(settings["MCP_PORT"]) if settings.get("MCP_PORT") else None
+        except ValueError:
+            parser.error(f"MCP_PORT must be a number, not {settings['MCP_PORT']!r}")
+    if not hasattr(args, "mcp_host"):
+        args.mcp_host = settings.get("MCP_HOST", "127.0.0.1")
+    if args.mcp_port is not None and not 0 <= args.mcp_port <= 65535:
+        parser.error("Use a port from 0 to 65535")
 
     args.repo = str(Path(args.repo).resolve())
     if args.collection is None:

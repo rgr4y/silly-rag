@@ -17,7 +17,7 @@ class ErrorTests(unittest.TestCase):
         self.args = SimpleNamespace(
             base_url="https://chat.example/v1", api_key="private",
             embed_base_url="https://user:private@embed.example:123/private?key=private",
-            embed_api_key="private", mcp_timeout=2, collection="sample",
+            embed_api_key="private", mcp_timeout=2, mcp_port=None, collection="sample",
             chat_model="chat", system_prompt="", query="test", ansi_out=False,
         )
         self.request = httpx.Request("POST", "https://embed.example/v1/embeddings")
