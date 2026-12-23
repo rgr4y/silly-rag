@@ -29,6 +29,21 @@ Run these commands inside the repository you want to search. The short alias is 
 
 Chat and embeddings default to the OpenAI API. Set `OPENAI_BASE_URL` and `CHAT_MODEL` to customize chat. Use `EMBED_BASE_URL`, `EMBED_API_KEY` and `EMBED_MODEL` for a separate embedding service. Indexing sends source text to the embedding service. Answers send retrieved excerpts to the chat service.
 
+### Incremental indexing and search
+
+Run `srag index` again after editing the repository. It compares chunk text and IDs, embeds only new or changed chunks, and removes stale chunks from the selected collection. A successful scan defines the full collection, so narrowing `EXTS` also removes excluded files. Failed scans and incomplete embedding batches leave the earlier index available. A concurrent database update cancels publication. Retry the command in that case.
+
+Python checks the configured model ID, vector dimensions and document format against collection metadata. Earlier collections with matching model and dimensions use the original raw document format. If you reuse one model name for different weights, set a distinct `EMBED_SPACE` or `--embed-space` and use a separate collection. An endpoint URL alone does not identify the weights. Qwen3 Embedding queries receive a retrieval instruction. Indexed document text stays unchanged.
+
+```bash
+srag search "order validation" --max-per-file 2
+srag ask "Where are orders validated?" --diverse
+srag explain "order validation" --top-k 12 --diverse
+srag explain "order validation" --json
+```
+
+`--diverse` selects at most one chunk per file. Set `MAX_PER_FILE` to share a cap across search, ask, chat, explain and MCP. The default of zero allows any number per file. A cap can yield fewer than the requested results. Explain sends one embedding request, skips chat, and reports scores, file counts and timings without printing source content.
+
 ## Bash CLI
 
 From a Git checkout, run `make install` to copy the standalone Bash CLI to `~/.local/bin/rag` and install its PDF helper. Bash uses a separate index from Python.

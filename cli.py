@@ -13,9 +13,26 @@ import ssl
 import subprocess
 import sys
 import threading
-from contextlib import closing, contextmanager
+from time import perf_counter
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
+
+
+import openai
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
+
+from silly_rag import __version__
+from silly_rag.chunk import ScanError, chunk_repo
+from silly_rag.config import db_path as default_db_path
+from silly_rag.config import load_settings, resolve_api_settings
+from silly_rag.store import IndexValidationError, Store, checked_vectors, document_space
+
+# Streaming failures surface from the SDK's HTTP transport directly.
+if int(openai.__version__.split(".")[0]) >= 3:
+    import httpx2 as httpx
+else:
+    import httpx
 
 
 def _sigint_handler(sig, frame):
@@ -24,21 +41,6 @@ def _sigint_handler(sig, frame):
 
 
 signal.signal(signal.SIGINT, _sigint_handler)
-
-import openai
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
-
-from silly_rag import __version__
-from silly_rag.chunk import chunk_repo, EXT_LANG, PROSE_EXTS
-from silly_rag.config import db_path as default_db_path
-from silly_rag.config import load_settings, resolve_api_settings
-from silly_rag.store import Store
-
-# Streaming failures surface from the SDK's HTTP transport directly.
-if int(openai.__version__.split(".")[0]) >= 3:
-    import httpx2 as httpx
-else:
-    import httpx
 
 DEFAULT_EXTS = (
     ".php .js .vue .ts .tsx .jsx .py .rs .md .txt .pdf "
@@ -160,7 +162,7 @@ def _api_client(args, service):
 
 
 def _error_message(exc):
-    if isinstance(exc, UserError):
+    if isinstance(exc, (UserError, ScanError, IndexValidationError)):
         return str(exc)
     return f"Unexpected {type(exc).__name__}. Check your configuration and retry."
 
@@ -169,11 +171,55 @@ def _store(args) -> Store:
     return Store(args.db)
 
 
-def _search(args, query):
-    with _api_client(args, "embedding") as client:
-        vector = client.embeddings.create(input=[query], model=args.embed_model).data[0].embedding
+def _query_input(model, query):
+    if "qwen3-embedding" in model.lower():
+        return "qwen3", (
+            "Instruct: Given a technical question, retrieve relevant code or passages "
+            "that answer it\nQuery: " + query
+        )
+    return "raw", query
+
+
+def _search(args, query, stats=None):
+    start = perf_counter()
+    space = getattr(args, "embed_space", "")
+    limit = getattr(args, "max_per_file", 0)
+    prefix, text = _query_input(args.embed_model, query)
     with closing(_store(args)) as store:
-        return store.similar(args.collection, vector, args.top_k)
+        dims = store.check_space(args.collection, args.embed_model, space)
+        if dims is None:
+            raise UserError(f"Collection {args.collection} not found. Run index first.")
+        before_embed = perf_counter()
+        with _api_client(args, "embedding") as client:
+            response = client.embeddings.create(input=[text], model=args.embed_model)
+            vector = next(checked_vectors(response, 1, dims))
+        after_embed = perf_counter()
+        results = store.similar(args.collection, vector, args.top_k, model=args.embed_model,
+                                space=space, max_per_file=limit, stats=stats)
+    if stats is not None:
+        stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vector),
+                     space=document_space(space), prefix=prefix, top_k=args.top_k, max_per_file=limit,
+                     selected=len(results), embed_ms=round((after_embed-before_embed)*1000, 3),
+                     total_ms=round((perf_counter()-start)*1000, 3))
+    return results
+
+
+def cmd_explain(args):
+    stats = {}
+    results = _search(args, args.query, stats)
+    rows = [{"id": row["id"], "score": row["score"]} for row in results]
+    if args.json:
+        print(json.dumps({**stats, "results": rows}))
+        return
+    print(f"{stats['collection']} · {stats['chunks']} chunks · SQLite / {stats['backend']}")
+    print(f"{stats['model']} · {stats['dimensions']} dimensions · {stats['space']} · query: {stats['prefix']}")
+    print(f"Top {args.top_k} · per file: {args.max_per_file or 'unlimited'} · "
+          f"{stats['examined']} examined · {stats['excluded']} excluded · "
+          f"{stats['selected']} selected from {stats['unique_files']} files")
+    print(f"Embedding {stats['embed_ms']} ms · ranking {stats['rank_ms']} ms · "
+          f"fetch {stats['fetch_ms']} ms · total {stats['total_ms']} ms")
+    for rank, row in enumerate(rows, 1):
+        print(f"{rank:3}  {row['score']: .5f}  {row['id']}")
 
 
 def _can_prompt_tty() -> bool:
@@ -234,28 +280,35 @@ def cmd_index(args):
     repo = Path(args.repo)
     exts = {e.strip() for e in args.exts.split() if e.strip()}
 
-    print(f"[1/3] chunking {repo} (budget={args.chunk_chars}c, ast={args.use_ast})...", file=sys.stderr)
-    chunks = chunk_repo(
-        repo=repo,
-        exts=exts,
-        budget=args.chunk_chars,
-        prose_overlap=args.prose_overlap,
-        use_ast=args.use_ast,
-        verbose=args.verbose,
-    )
-
+    if args.batch_size <= 0:
+        raise UserError("Batch size must be positive.")
+    if args.chunk_chars <= 0 or not 0 <= args.prose_overlap < args.chunk_chars:
+        raise UserError("Prose overlap must be nonnegative and smaller than the chunk budget.")
+    if not exts:
+        raise UserError("No extensions selected. Previous index preserved.")
+    space = getattr(args, "embed_space", "")
     with closing(_store(args)) as store:
-        store.set_repo_path(collection, args.repo)
-        existing = store.embedded_ids(collection)
-        todo = [(cid, content) for cid, content in chunks if cid not in existing]
-        print(f"[2/3] {len(existing)} embedded, {len(todo)} todo (of {len(chunks)})", file=sys.stderr)
-        if not todo:
+        version = store.data_version()
+        dims = store.check_space(collection, args.embed_model, space, args.repo)
+        print(f"[1/3] chunking {repo} (budget={args.chunk_chars}c, ast={args.use_ast})...", file=sys.stderr)
+        chunks = chunk_repo(
+            repo=repo,
+            exts=exts,
+            budget=args.chunk_chars,
+            prose_overlap=args.prose_overlap,
+            use_ast=args.use_ast,
+            verbose=args.verbose,
+        )
+
+        todo, obsolete = store.changes(collection, chunks, dims)
+        if not todo and not obsolete:
             print("[3/3] nothing to embed.", file=sys.stderr)
             return
-        with _api_client(args, "embedding") as client:
-            print(f"[3/3] embedding -> '{collection}'...", file=sys.stderr)
+        with _api_client(args, "embedding") if todo else nullcontext() as client:
+            print(f"[3/3] updating collection '{collection}'...", file=sys.stderr)
             store.embed_and_store(collection, todo, client, args.embed_model,
-                                  args.batch_size, repo_path=args.repo)
+                                  args.batch_size, repo_path=args.repo, obsolete=obsolete,
+                                  space=space, version=version)
     print("done.", file=sys.stderr)
 
 
@@ -509,10 +562,11 @@ def _main():
     parser.add_argument("--ext", action="append", dest="extra_exts", default=[],
                         help="Additional file extensions (repeatable)")
     parser.add_argument("--embed-model", default=settings.get("EMBED_MODEL", "text-embedding-3-small"))
+    parser.add_argument("--embed-space", default=settings.get("EMBED_SPACE", ""),
+                        help="Optional embedding revision or space identifier")
     parser.add_argument("--chat-model", default=settings.get("CHAT_MODEL", "gpt-4.1"))
     parser.add_argument("--chunk-chars", type=int, default=int(settings.get("CHUNK_CHARS", "1800")))
     parser.add_argument("--prose-overlap", type=int, default=int(settings.get("PROSE_OVERLAP", settings.get("OVERLAP", "200"))))
-    parser.add_argument("--top-k", type=int, default=int(settings.get("TOP_K", "8")))
     parser.add_argument("--batch-size", type=int, default=int(settings.get("BATCH_SIZE", "50")))
     parser.add_argument("--no-ast", action="store_true", default=settings.get("USE_AST", "1") == "0")
     parser.add_argument("--base-url", help="Chat endpoint (OPENAI_BASE_URL)")
@@ -527,6 +581,16 @@ def _main():
     parser.add_argument("-v", "--verbose", action="count", default=0,
                         help="Verbosity: -v files, -vv chunks, -vvv chunk content")
 
+    def retrieval_options(target):
+        target.add_argument("--top-k", type=int, default=argparse.SUPPRESS,
+                            help="Number of results to retrieve")
+        options = target.add_mutually_exclusive_group()
+        options.add_argument("--max-per-file", type=int, default=argparse.SUPPRESS,
+                             help="Maximum results per file (0 for unlimited)")
+        options.add_argument("--diverse", action="store_const", dest="max_per_file", const=1,
+                             default=argparse.SUPPRESS, help="Select one result per file")
+
+    retrieval_options(parser)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("index", help="Chunk and embed the repo")
     p_search = sub.add_parser("search", help="Semantic similarity search")
@@ -537,9 +601,20 @@ def _main():
     sub.add_parser("list", help="List all indexed collections")
     p_mcp = sub.add_parser("mcp", help="Run as MCP server (stdio)")
     p_mcp.add_argument("mcp_collection", nargs="?", default=None)
-    sub.add_parser("chat", help="Interactive chat loop")
+    p_chat = sub.add_parser("chat", help="Interactive chat loop")
+    explain = sub.add_parser("explain", help="Show semantic ranking and timings without chat")
+    explain.add_argument("query")
+    explain.add_argument("--json", action="store_true")
+    for target in (p_search, p_ask, p_chat, p_mcp, explain):
+        retrieval_options(target)
 
     args = parser.parse_args()
+    if not hasattr(args, "top_k"):
+        args.top_k = int(settings.get("TOP_K", "8"))
+    if not hasattr(args, "max_per_file"):
+        args.max_per_file = int(settings.get("MAX_PER_FILE", "0"))
+    if args.max_per_file < 0 or args.top_k < 1:
+        parser.error("Use nonnegative max-per-file and positive top-k")
     resolve_api_settings(args, settings)
     args.mcp_timeout = int(settings.get("MCP_TIMEOUT", "120"))
 
@@ -566,6 +641,8 @@ def _main():
         cmd_index(args)
     elif args.command == "list":
         cmd_list(args)
+    elif args.command == "explain":
+        cmd_explain(args)
     elif args.command == "search":
         if not args.query:
             parser.error("search requires a query")
