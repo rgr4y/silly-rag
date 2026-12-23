@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.simple-rag.db
+.rag-chunks.db
+.venv/
+.DS_Store
+.env
+config.env
+.pypirc
