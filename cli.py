@@ -16,6 +16,7 @@ import sys
 import threading
 from time import perf_counter
 from contextlib import closing, contextmanager, nullcontext
+from copy import copy
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -524,14 +525,44 @@ def cmd_chat(args):
         print()
 
 
+MCP_SCOPE = {
+    "only": {
+        "type": "array", "items": {"type": "string"},
+        "description": "Search only files matching these globs, where * also matches /. "
+                       "For example [\"app/*\", \"src/*\"] for implementation or [\"docs/*\", \"*.md\"] for documentation.",
+    },
+    "boost": {
+        "type": "array", "items": {"type": "string"},
+        "description": "GLOB=DELTA rules added to cosine similarity (range -1 to 1), first match wins. "
+                       "For example [\"docs/*=-0.1\", \"tests/*=-0.1\"] to favour implementation.",
+    },
+}
+
+
+def _call_args(args, tool_args):
+    """Apply per-call path scope. Call rules come before configured ones, so they win."""
+    only, boosts = tool_args.get("only") or [], tool_args.get("boost") or []
+    if not (isinstance(only, list) and isinstance(boosts, list)
+            and all(isinstance(x, str) and x for x in [*only, *boosts])):
+        raise UserError("only and boost must be lists of non-empty strings.")
+    if not only and not boosts:
+        return args
+    configured = args.path_rules
+    call = copy(args)
+    call.path_rules = PathRules(only or configured.only,
+                                [*map(parse_boost, boosts), *configured.boosts])
+    return call
+
+
 def cmd_mcp(args):
     tools = [
         {
             "name": "search",
-            "description": "Semantic search: returns top-k relevant chunks. Each chunk has a header (file/lang/symbol/lines).",
+            "description": ("Semantic search: returns top-k relevant chunks. Each chunk has a header "
+                            "(file/lang/symbol/lines). Use only/boost to scope to code or documentation."),
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "Search query"}},
+                "properties": {"query": {"type": "string", "description": "Search query"}, **MCP_SCOPE},
                 "required": ["query"],
             },
         },
@@ -540,7 +571,7 @@ def cmd_mcp(args):
             "description": "Ask a question about the codebase (RAG: retrieve + LLM answer). Slower than search.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "Question to ask"}},
+                "properties": {"query": {"type": "string", "description": "Question to ask"}, **MCP_SCOPE},
                 "required": ["query"],
             },
         },
@@ -581,15 +612,20 @@ def cmd_mcp(args):
 
     def call_tool(req_id, params):
         name = params.get("name")
-        q = (params.get("arguments") or {}).get("query", "")
+        tool_args = params.get("arguments") or {}
+        q = tool_args.get("query", "")
+        try:
+            call = _call_args(args, tool_args)
+        except (UserError, IndexValidationError) as exc:
+            return _error(req_id, f"invalid arguments: {exc}", -32602)
         if name == "search":
             def do_search():
-                results = _search(args, q)
+                results = _search(call, q)
                 return "\n".join(json.dumps(r) for r in results)
             fn = do_search
         elif name == "ask":
             def do_ask():
-                results = _search(args, q)
+                results = _search(call, q)
                 ctx = "\n".join(f"--- {r['id']} ---\n{r['content']}\n" for r in results)
                 system = args.system_prompt or DEFAULT_SYSTEM_PROMPT
                 with _api_client(args, "chat") as client:

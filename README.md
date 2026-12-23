@@ -67,6 +67,8 @@ srag --exclude 'public/vendor/*' index
 
 `--only` searches matching files and nothing else. `--boost GLOB=DELTA` adds `DELTA` to the cosine similarity of matching files before ranking. Similarity ranges from -1 to 1, and nearby results often differ by a few hundredths, so start with small values. The first matching rule applies. Command-line boosts come before `PATH_BOOST`, so they override it for the same files. Results report `score`, the ranking value, and `similarity`, the raw cosine.
 
+MCP `search` and `ask` accept optional `only` and `boost` arrays with the same syntax, so the calling agent can scope each query to implementation or documentation. Per-call boosts come before configured ones. A per-call `only` replaces the configured one.
+
 `EXCLUDE` and `--exclude` keep matching files out of the index. Use them for vendored or generated files that a repository commits. Exclusion changes the scan, so the next `srag index` removes matching chunks without embedding anything. Removing a pattern re-embeds those files.
 
 ### Evaluating retrieval
