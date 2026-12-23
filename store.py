@@ -6,7 +6,8 @@ import math
 import sqlite3
 import struct
 import sys
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
 from time import perf_counter
@@ -240,8 +241,12 @@ class Store:
     def embed_and_store(
         self, collection: str, entries: list[tuple[str, str]], client: OpenAI | None,
         model: str, batch_size: int = 50, repo_path: str | None = None, *,
-        obsolete=(), space="", version=None,
+        obsolete=(), space="", version=None, concurrency=1,
     ) -> int:
+        """Embed entries into a staging table, then publish them and drop obsolete IDs in one transaction.
+
+        With concurrency > 1, up to that many requests run at once. Results are staged in input order.
+        """
         if entries and client is None:
             raise IndexValidationError("Embedding client required for new or modified chunks.")
         if not entries and not obsolete:
@@ -250,21 +255,37 @@ class Store:
             raise IndexValidationError("Finish the current transaction before indexing.")
         if batch_size <= 0:
             raise IndexValidationError("Batch size must be positive.")
+        if concurrency < 1:
+            raise IndexValidationError("Embedding concurrency must be at least 1.")
         if version is None:
             version = self.data_version()
         dims = self.check_space(collection, model, space, repo_path)
         # Only the connection-local staging table changes during network requests.
         self.db.execute("CREATE TEMP TABLE staged(id TEXT PRIMARY KEY, content TEXT, vector BLOB)")
+        batches = [entries[start:start + batch_size] for start in range(0, len(entries), batch_size)]
+
+        def fetch(batch):
+            return client.embeddings.create(input=[text for _, text in batch], model=model)
+
+        pool = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
         try:
-            for start in range(0, len(entries), batch_size):
-                batch = entries[start:start + batch_size]
-                response = client.embeddings.create(input=[text for _, text in batch], model=model)
+            # Keep a bounded window of requests in flight so finished vectors never pile up.
+            pending = deque()
+            submitted = done = embedded = 0
+            while done < len(batches):
+                while pool and submitted < len(batches) and len(pending) < 2 * concurrency:
+                    pending.append(pool.submit(fetch, batches[submitted]))
+                    submitted += 1
+                batch = batches[done]
+                response = pending.popleft().result() if pool else fetch(batch)
                 with self.db:
                     vectors = checked_vectors(response, len(batch), dims)
                     for (key, text), vector in zip(batch, vectors, strict=True):
                         dims = len(vector)
                         self.db.execute("INSERT INTO staged VALUES (?,?,?)", (key, text, _pack(vector)))
-                print(f"  embedded {start + len(batch)}/{len(entries)}", file=sys.stderr)
+                done += 1
+                embedded += len(batch)
+                print(f"  embedded {embedded}/{len(entries)}", file=sys.stderr)
 
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -277,6 +298,8 @@ class Store:
                     "INSERT OR REPLACE INTO embeddings(collection_id,id,content,embedding) "
                     "SELECT ?,id,content,vector FROM staged", (cid,))
         finally:
+            if pool:
+                pool.shutdown(wait=True, cancel_futures=True)
             self.db.execute("DROP TABLE temp.staged")
         return len(entries)
 

@@ -37,6 +37,8 @@ Python checks the configured model ID, vector dimensions and document format aga
 
 With OpenRouter, one model name can be served by several providers at different precisions, so mixed providers mean mixed vectors. Set `EMBED_PROVIDER` or `--embed-provider` to one provider slug, such as `nebius`. Every embedding request then sets `provider.only` to that slug, disables fallbacks, and sets `data_collection` to `deny`. A request fails rather than reach another provider. The slug becomes part of the collection's document format, so changing or removing it requires a new collection. Use this setting only with OpenRouter. Other endpoints may reject the routing field.
 
+Set `EMBED_CONCURRENCY` or `--embed-concurrency` to keep several embedding requests in flight while indexing. Batches are staged in their original order, and any failed request discards the whole run, leaving the previous index in place.
+
 ```bash
 srag search "order validation" --max-per-file 2
 srag ask "Where are orders validated?" --diverse

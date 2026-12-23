@@ -398,6 +398,8 @@ def cmd_index(args):
 
     if args.batch_size <= 0:
         raise UserError("Batch size must be positive.")
+    if getattr(args, "embed_concurrency", 1) < 1:
+        raise UserError("Embedding concurrency must be at least 1.")
     if args.chunk_chars <= 0 or not 0 <= args.prose_overlap < args.chunk_chars:
         raise UserError("Prose overlap must be nonnegative and smaller than the chunk budget.")
     if not exts:
@@ -425,7 +427,8 @@ def cmd_index(args):
             print(f"[3/3] updating collection '{collection}'...", file=sys.stderr)
             store.embed_and_store(collection, todo, client, args.embed_model,
                                   args.batch_size, repo_path=args.repo, obsolete=obsolete,
-                                  space=space, version=version)
+                                  space=space, version=version,
+                                  concurrency=getattr(args, "embed_concurrency", 1))
     print("done.", file=sys.stderr)
 
 
@@ -724,6 +727,8 @@ def _main():
     parser.add_argument("--chunk-chars", type=int, default=int(settings.get("CHUNK_CHARS", "1800")))
     parser.add_argument("--prose-overlap", type=int, default=int(settings.get("PROSE_OVERLAP", settings.get("OVERLAP", "200"))))
     parser.add_argument("--batch-size", type=int, default=int(settings.get("BATCH_SIZE", "50")))
+    parser.add_argument("--embed-concurrency", type=int, default=int(settings.get("EMBED_CONCURRENCY", "1")),
+                        help="Embedding requests in flight while indexing (EMBED_CONCURRENCY)")
     parser.add_argument("--no-ast", action="store_true", default=settings.get("USE_AST", "1") == "0")
     parser.add_argument("--base-url", help="Chat endpoint (OPENAI_BASE_URL)")
     parser.add_argument("--api-key", help="Chat credential (OPENAI_API_KEY)")
