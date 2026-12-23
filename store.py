@@ -7,6 +7,7 @@ import sqlite3
 import struct
 import sys
 from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 from time import perf_counter
 
@@ -50,6 +51,64 @@ def document_space(space: str) -> str:
 
 def source_file(key: str) -> str:
     return key.rsplit("#L", 1)[0]
+
+
+def parse_boost(rule: str) -> tuple[str, float]:
+    """Parse GLOB=DELTA. The delta is added to cosine similarity, which spans -1 to 1."""
+    glob, sep, value = rule.rpartition("=")
+    try:
+        delta = float(value)
+    except ValueError:
+        delta = math.nan
+    if not sep or not glob or not math.isfinite(delta):
+        raise IndexValidationError(f"Invalid path boost {rule!r}. Use GLOB=DELTA, such as 'docs/*=-0.05'.")
+    return glob, delta
+
+
+def cap_per_file(candidates, top_k, max_per_file):
+    """Take ranked (key, ...) tuples in order, keeping at most max_per_file per file (0 = no cap)."""
+    selected = []
+    counts = Counter()
+    excluded = 0
+    for item in candidates:
+        source = source_file(item[0])
+        if max_per_file and counts[source] >= max_per_file:
+            excluded += 1
+            continue
+        selected.append(item)
+        counts[source] += 1
+        if len(selected) == top_k:
+            break
+    return selected, excluded, counts
+
+
+class PathRules:
+    """Query-time path filter and score adjustments, matched against each chunk's file path.
+
+    Globs use fnmatch, where * also matches /. The first matching boost applies.
+    """
+
+    def __init__(self, only=(), boosts=()):
+        self.only = tuple(only)
+        self.boosts = tuple(boosts)
+        self._cache: dict[str, float | None] = {}
+
+    def __bool__(self):
+        return bool(self.only or self.boosts)
+
+    def describe(self) -> dict:
+        return {"only": list(self.only), "boosts": [f"{g}={d:+g}" for g, d in self.boosts]}
+
+    def delta(self, key: str) -> float | None:
+        """Return the score adjustment for a chunk, or None when the filter excludes it."""
+        path = source_file(key)
+        if path not in self._cache:
+            if self.only and not any(fnmatchcase(path, glob) for glob in self.only):
+                self._cache[path] = None
+            else:
+                self._cache[path] = next(
+                    (d for glob, d in self.boosts if fnmatchcase(path, glob)), 0.0)
+        return self._cache[path]
 
 
 def checked_vectors(response, count, dims=None):
@@ -226,7 +285,13 @@ class Store:
         collection: str,
         query_vec: list[float],
         top_k: int = 8, *, model=None, space="", max_per_file=0, stats=None,
+        rules: PathRules | None = None, content=True,
     ) -> list[dict]:
+        """Rank chunks by cosine similarity plus any path boost.
+
+        Each result has score (ranking value) and similarity (raw cosine).
+        With content=False, rows carry no source text.
+        """
         if max_per_file < 0:
             raise IndexValidationError("Maximum per file must be nonnegative.")
         if top_k <= 0:
@@ -252,28 +317,19 @@ class Store:
                 "SELECT id, embedding FROM embeddings WHERE collection_id=?", (cid,)
             )
             rank = self._similar_numpy if _HAS_NUMPY else self._similar_pure
-            candidates = rank(rows, query_vec, None if max_per_file else top_k)
-            ranked = []
-            counts = Counter()
-            excluded = 0
-            for key, score in candidates:
-                source = source_file(key)
-                if max_per_file and counts[source] >= max_per_file:
-                    excluded += 1
-                    continue
-                ranked.append((key, score))
-                counts[source] += 1
-                if len(ranked) == top_k:
-                    break
+            rules = rules or None
+            candidates, filtered = rank(rows, query_vec, None if max_per_file else top_k, rules)
+            ranked, excluded, counts = cap_per_file(candidates, top_k, max_per_file)
             if stats is not None:
                 rank_ms = round((perf_counter() - start_time) * 1000, 3)
                 stats.update(chunks=self.count(collection), backend="numpy" if _HAS_NUMPY else "python",
                              rank_ms=rank_ms,
-                             examined=len(ranked)+excluded, excluded=excluded, unique_files=len(counts))
+                             examined=len(ranked)+excluded, excluded=excluded, unique_files=len(counts),
+                             filtered=filtered, rules=rules.describe() if rules else None)
                 fetch_start = perf_counter()
             contents = {}
-            for start in range(0, len(ranked), 900):
-                keys = [key for key, _ in ranked[start:start + 900]]
+            for start in range(0, len(ranked) if content else 0, 900):
+                keys = [key for key, *_ in ranked[start:start + 900]]
                 placeholders = ",".join("?" for _ in keys)
                 contents.update(self.db.execute(
                     "SELECT id, content FROM embeddings "
@@ -283,17 +339,18 @@ class Store:
             if stats is not None:
                 stats["fetch_ms"] = round((perf_counter() - fetch_start) * 1000, 3)
             return [
-                {"id": key, "score": score, "content": contents[key]}
-                for key, score in ranked
+                {"id": key, "score": score, "similarity": raw,
+                 **({"content": contents[key]} if content else {})}
+                for key, score, raw in ranked
             ]
         finally:
             self.db.execute("RELEASE similarity_search")
 
-    def _similar_numpy(self, rows, query_vec, top_k):
+    def _similar_numpy(self, rows, query_vec, top_k, rules=None):
         q = np.asarray(query_vec, dtype=np.float32)
         q_norm = np.linalg.norm(q)
         if q_norm == 0:
-            return []
+            return [], 0
 
         # _pack stores native float32 values. Rank in blocks to bound memory
         # while retaining the original score order and tie handling.
@@ -309,28 +366,45 @@ class Store:
             norms[norms == 0] = 1.0
             scores.append((matrix @ q) / norms)
         if not scores:
-            return []
-        values = np.concatenate(scores)
-        top_idx = np.argsort(values)[::-1][:top_k]
-        return ((ids[i], float(values[i])) for i in top_idx)
+            return [], 0
+        raw = np.concatenate(scores)
+        filtered = 0
+        if rules:
+            deltas = np.fromiter(
+                (math.nan if (d := rules.delta(key)) is None else d for key in ids),
+                dtype=np.float64, count=len(ids))
+            values = raw + deltas
+            keep = np.flatnonzero(~np.isnan(values))
+            filtered = len(ids) - len(keep)
+            top_idx = keep[np.argsort(values[keep])[::-1][:top_k]]
+        else:
+            values = raw
+            top_idx = np.argsort(values)[::-1][:top_k]
+        return ((ids[i], float(values[i]), float(raw[i])) for i in top_idx), filtered
 
-    def _similar_pure(self, rows, query_vec, top_k):
+    def _similar_pure(self, rows, query_vec, top_k, rules=None):
         q_norm = math.sqrt(sum(x * x for x in query_vec))
         if q_norm == 0:
-            return []
+            return [], 0
 
         scored = []
+        filtered = 0
         for eid, blob in rows:
             if len(blob) != len(query_vec) * 4:
                 raise IndexValidationError("Stored vector dimensions do not match the query")
+            delta = rules.delta(eid) if rules else 0.0
+            if delta is None:
+                filtered += 1
+                continue
             vec = _unpack(blob)
             dot = sum(a * b for a, b in zip(query_vec, vec))
             v_norm = math.sqrt(sum(x * x for x in vec))
             score = dot / (q_norm * v_norm) if v_norm > 0 else 0.0
-            scored.append((score, eid))
+            scored.append((score + delta, eid, score))
 
         scored.sort(reverse=True)
-        return ((eid, score) for score, eid in (scored if top_k is None else scored[:top_k]))
+        top = scored if top_k is None else scored[:top_k]
+        return ((eid, score, raw) for score, eid, raw in top), filtered
 
     def list_collections(self) -> list[dict]:
         rows = self.db.execute(

@@ -12,6 +12,7 @@ Strategy:
 from __future__ import annotations
 
 from collections import Counter
+import fnmatch
 import os
 import pathlib
 import stat
@@ -342,6 +343,12 @@ def list_files(repo: pathlib.Path) -> list[pathlib.Path]:
     return files
 
 
+def _skip_dir(rel: str) -> bool:
+    # Entries such as public/build span several path segments.
+    path = "/" + pathlib.PurePath(rel).parent.as_posix() + "/"
+    return any(f"/{name}/" in path for name in SKIP_DIRS)
+
+
 def _unique_chunk_ids(chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Keep the last occurrence at the ID retained by legacy INSERT OR REPLACE."""
     remaining = Counter(key for key, _ in chunks)
@@ -362,7 +369,9 @@ def chunk_repo(
     prose_overlap: int,
     use_ast: bool,
     verbose: int = 0,
+    exclude: tuple[str, ...] | list[str] = (),
 ) -> list[tuple[str, str]]:
+    """Chunk every selected file. Paths matching an exclude glob (fnmatch, * spans /) are skipped."""
     if use_ast:
         _ensure_ts()
 
@@ -370,6 +379,7 @@ def chunk_repo(
     all_chunks: list[tuple[str, str]] = []
     nf = ast_n = regex_n = prose_n = 0
     skipped: list[tuple[str, str]] = []
+    excluded = 0
 
     for p in files:
         suffix = p.suffix.lower()
@@ -377,9 +387,12 @@ def chunk_repo(
             continue
         if p.name in SKIP_NAMES:
             continue
-        if any(s in p.relative_to(repo).parts for s in SKIP_DIRS):
-            continue
         rel = str(p.relative_to(repo))
+        if _skip_dir(rel):
+            continue
+        if any(fnmatch.fnmatchcase(pathlib.PurePath(rel).as_posix(), glob) for glob in exclude):
+            excluded += 1
+            continue
         try:
             info = p.stat()
         except FileNotFoundError:
@@ -442,6 +455,8 @@ def chunk_repo(
                 preview = content[:200].replace("\n", "\\n")
                 print(f"    {preview}{'...' if len(content) > 200 else ''}", file=sys.stderr)
 
+    if excluded:
+        print(f"  excluded {excluded} file(s) by pattern", file=sys.stderr)
     print(f"chunked {nf} files -> {len(all_chunks)} chunks "
           f"(ast: {ast_n}, regex: {regex_n}, prose: {prose_n})", file=sys.stderr)
     if skipped:

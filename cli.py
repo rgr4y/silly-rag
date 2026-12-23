@@ -26,7 +26,10 @@ from silly_rag import __version__
 from silly_rag.chunk import ScanError, chunk_repo
 from silly_rag.config import db_path as default_db_path
 from silly_rag.config import load_settings, resolve_api_settings
-from silly_rag.store import IndexValidationError, Store, checked_vectors, document_space
+from silly_rag.store import (
+    IndexValidationError, PathRules, Store, cap_per_file, checked_vectors, document_space, parse_boost,
+    source_file,
+)
 
 # Streaming failures surface from the SDK's HTTP transport directly.
 if int(openai.__version__.split(".")[0]) >= 3:
@@ -195,7 +198,8 @@ def _search(args, query, stats=None):
             vector = next(checked_vectors(response, 1, dims))
         after_embed = perf_counter()
         results = store.similar(args.collection, vector, args.top_k, model=args.embed_model,
-                                space=space, max_per_file=limit, stats=stats)
+                                space=space, max_per_file=limit, stats=stats,
+                                rules=getattr(args, "path_rules", None))
     if stats is not None:
         stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vector),
                      space=document_space(space), prefix=prefix, top_k=args.top_k, max_per_file=limit,
@@ -207,19 +211,113 @@ def _search(args, query, stats=None):
 def cmd_explain(args):
     stats = {}
     results = _search(args, args.query, stats)
-    rows = [{"id": row["id"], "score": row["score"]} for row in results]
+    rows = [{"id": row["id"], "score": row["score"], "similarity": row["similarity"]} for row in results]
     if args.json:
         print(json.dumps({**stats, "results": rows}))
         return
+    rules = stats["rules"]
     print(f"{stats['collection']} · {stats['chunks']} chunks · SQLite / {stats['backend']}")
     print(f"{stats['model']} · {stats['dimensions']} dimensions · {stats['space']} · query: {stats['prefix']}")
     print(f"Top {args.top_k} · per file: {args.max_per_file or 'unlimited'} · "
           f"{stats['examined']} examined · {stats['excluded']} excluded · "
           f"{stats['selected']} selected from {stats['unique_files']} files")
+    if rules:
+        print(f"Paths: {_describe_rules(rules)} · {stats['filtered']} chunks filtered")
     print(f"Embedding {stats['embed_ms']} ms · ranking {stats['rank_ms']} ms · "
           f"fetch {stats['fetch_ms']} ms · total {stats['total_ms']} ms")
     for rank, row in enumerate(rows, 1):
-        print(f"{rank:3}  {row['score']: .5f}  {row['id']}")
+        raw = f"  (similarity {row['similarity']: .5f})" if row["score"] != row["similarity"] else ""
+        print(f"{rank:3}  {row['score']: .5f}  {row['id']}{raw}")
+
+
+def _describe_rules(rules):
+    parts = []
+    if rules["only"]:
+        parts.append("only " + " ".join(rules["only"]))
+    if rules["boosts"]:
+        parts.append("boosts " + " ".join(rules["boosts"]))
+    return " · ".join(parts)
+
+
+def _load_questions(path):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        raise UserError(f"Cannot read questions file {path}: {exc}") from None
+    if isinstance(data, dict):
+        data = [{"query": query, "expect": expect} for query, expect in data.items()]
+    cases = []
+    for item in data if isinstance(data, list) else ():
+        expect = item.get("expect") if isinstance(item, dict) else None
+        expect = [expect] if isinstance(expect, str) else expect
+        if (not isinstance(item.get("query"), str) or not item["query"].strip() or not expect
+                or not all(isinstance(e, str) and e for e in expect)):
+            raise UserError(f"Invalid question in {path}: {json.dumps(item)[:200]}")
+        cases.append({"query": item["query"], "expect": expect})
+    if not cases:
+        raise UserError(f"No questions in {path}. Use {{\"query\": \"path\"}} or "
+                        f"[{{\"query\": ..., \"expect\": [paths]}}].")
+    return cases
+
+
+def cmd_eval(args):
+    """Rank the whole collection for each question and report where the expected files land."""
+    cases = _load_questions(args.questions)
+    space = getattr(args, "embed_space", "")
+    start = perf_counter()
+    with closing(_store(args)) as store:
+        dims = store.check_space(args.collection, args.embed_model, space)
+        if dims is None:
+            raise UserError(f"Collection {args.collection} not found. Run index first.")
+        total = store.count(args.collection)
+        texts = [_query_input(args.embed_model, case["query"])[1] for case in cases]
+        vectors = []
+        with _api_client(args, "embedding") as client:
+            for first in range(0, len(texts), args.batch_size):
+                batch = texts[first:first + args.batch_size]
+                response = client.embeddings.create(input=batch, model=args.embed_model)
+                vectors.extend(checked_vectors(response, len(batch), dims))
+        rows = []
+        for case, vector in zip(cases, vectors, strict=True):
+            ranking = store.similar(args.collection, vector, total, model=args.embed_model, space=space,
+                                    rules=args.path_rules, content=False)
+            ranked = [(row["id"],) for row in ranking]
+            files = list(dict.fromkeys(source_file(key) for key, in ranked))
+            expect = set(case["expect"])
+            selected, _, _ = cap_per_file(ranked, args.top_k, args.max_per_file)
+            rows.append({
+                "query": case["query"],
+                "expect": case["expect"],
+                "file_rank": next((n for n, f in enumerate(files, 1) if f in expect), None),
+                "chunk_rank": next((n for n, (key,) in enumerate(ranked, 1) if source_file(key) in expect), None),
+                "selected": any(source_file(key) in expect for key, in selected),
+                "top": files[:3],
+            })
+    ranks = [row["file_rank"] for row in rows]
+    report = {
+        "collection": args.collection, "model": args.embed_model, "chunks": total,
+        "questions": len(rows), "top_k": args.top_k, "max_per_file": args.max_per_file,
+        "rules": args.path_rules.describe() if args.path_rules else None,
+        "mrr": round(sum(1 / r for r in ranks if r) / len(rows), 4),
+        **{f"hit{k}": sum(1 for r in ranks if r and r <= k) for k in (1, 5, 10)},
+        "selected": sum(row["selected"] for row in rows),
+        "total_ms": round((perf_counter() - start) * 1000, 3),
+        "results": rows,
+    }
+    if args.json:
+        print(json.dumps(report))
+        return
+    print(f"{report['collection']} · {total} chunks · {report['model']} · {len(rows)} questions")
+    if report["rules"]:
+        print(f"Paths: {_describe_rules(report['rules'])}")
+    print(f"File rank MRR {report['mrr']:.3f} · hit@1 {report['hit1']} · hit@5 {report['hit5']} · "
+          f"hit@10 {report['hit10']} · in selected top {args.top_k} "
+          f"(per file: {args.max_per_file or 'unlimited'}) {report['selected']}/{len(rows)}")
+    for row in rows:
+        rank = row["file_rank"] or "-"
+        print(f"{rank:>5}  {'✓' if row['selected'] else '✗'}  {row['query'][:70]}")
+        if row["file_rank"] != 1:
+            print(f"         expected {', '.join(row['expect'])}; top {', '.join(row['top'])}")
 
 
 def _can_prompt_tty() -> bool:
@@ -298,6 +396,7 @@ def cmd_index(args):
             prose_overlap=args.prose_overlap,
             use_ast=args.use_ast,
             verbose=args.verbose,
+            exclude=getattr(args, "exclude", ()),
         )
 
         todo, obsolete = store.changes(collection, chunks, dims)
@@ -561,6 +660,8 @@ def _main():
                         help="Root dir to index")
     parser.add_argument("--ext", action="append", dest="extra_exts", default=[],
                         help="Additional file extensions (repeatable)")
+    parser.add_argument("--exclude", action="append", metavar="GLOB", default=[],
+                        help="Skip files matching GLOB when indexing (repeatable; adds to EXCLUDE)")
     parser.add_argument("--embed-model", default=settings.get("EMBED_MODEL", "text-embedding-3-small"))
     parser.add_argument("--embed-space", default=settings.get("EMBED_SPACE", ""),
                         help="Optional embedding revision or space identifier")
@@ -589,6 +690,11 @@ def _main():
                              help="Maximum results per file (0 for unlimited)")
         options.add_argument("--diverse", action="store_const", dest="max_per_file", const=1,
                              default=argparse.SUPPRESS, help="Select one result per file")
+        target.add_argument("--only", action="append", metavar="GLOB", default=argparse.SUPPRESS,
+                            help="Search only files matching GLOB (repeatable; * matches /)")
+        target.add_argument("--boost", action="append", metavar="GLOB=DELTA", default=argparse.SUPPRESS,
+                            help="Add DELTA to the score of files matching GLOB (repeatable; "
+                                 "overrides PATH_BOOST)")
 
     retrieval_options(parser)
     sub = parser.add_subparsers(dest="command")
@@ -605,7 +711,10 @@ def _main():
     explain = sub.add_parser("explain", help="Show semantic ranking and timings without chat")
     explain.add_argument("query")
     explain.add_argument("--json", action="store_true")
-    for target in (p_search, p_ask, p_chat, p_mcp, explain):
+    evaluate = sub.add_parser("eval", help="Score retrieval against a questions file")
+    evaluate.add_argument("questions", help='JSON: {"query": "path"} or [{"query": ..., "expect": [paths]}]')
+    evaluate.add_argument("--json", action="store_true")
+    for target in (p_search, p_ask, p_chat, p_mcp, explain, evaluate):
         retrieval_options(target)
 
     args = parser.parse_args()
@@ -615,6 +724,13 @@ def _main():
         args.max_per_file = int(settings.get("MAX_PER_FILE", "0"))
     if args.max_per_file < 0 or args.top_k < 1:
         parser.error("Use nonnegative max-per-file and positive top-k")
+    try:
+        boosts = [parse_boost(rule) for rule in
+                  [*getattr(args, "boost", []), *settings.get("PATH_BOOST", "").split()]]
+    except IndexValidationError as exc:
+        parser.error(str(exc))
+    args.path_rules = PathRules(getattr(args, "only", []), boosts)
+    args.exclude = [*settings.get("EXCLUDE", "").split(), *args.exclude]
     resolve_api_settings(args, settings)
     args.mcp_timeout = int(settings.get("MCP_TIMEOUT", "120"))
 
@@ -643,6 +759,8 @@ def _main():
         cmd_list(args)
     elif args.command == "explain":
         cmd_explain(args)
+    elif args.command == "eval":
+        cmd_eval(args)
     elif args.command == "search":
         if not args.query:
             parser.error("search requires a query")

@@ -44,6 +44,35 @@ srag explain "order validation" --json
 
 `--diverse` selects at most one chunk per file. Set `MAX_PER_FILE` to share a cap across search, ask, chat, explain and MCP. The default of zero allows any number per file. A cap can yield fewer than the requested results. Explain sends one embedding request, skips chat, and reports scores, file counts and timings without printing source content.
 
+### Path filters, boosts and exclusions
+
+Globs match the file path relative to the repository and use `fnmatch`, where `*` also matches `/`. Patterns cannot contain spaces.
+
+```bash
+srag explain "order validation" --only 'app/*' --only 'config/*'
+srag search "order validation" --boost 'docs/*=-0.05' --boost 'tests/*=-0.05'
+srag --exclude 'public/vendor/*' index
+```
+
+`--only` searches matching files and nothing else. `--boost GLOB=DELTA` adds `DELTA` to the cosine similarity of matching files before ranking. Similarity ranges from -1 to 1, and nearby results often differ by a few hundredths, so start with small values. The first matching rule applies. Command-line boosts come before `PATH_BOOST`, so they override it for the same files. Results report `score`, the ranking value, and `similarity`, the raw cosine.
+
+`EXCLUDE` and `--exclude` keep matching files out of the index. Use them for vendored or generated files that a repository commits. Exclusion changes the scan, so the next `srag index` removes matching chunks without embedding anything. Removing a pattern re-embeds those files.
+
+### Evaluating retrieval
+
+`srag eval` scores the current settings against a JSON file of questions and expected files. Use an object that maps each question to one path, or a list of `{"query": ..., "expect": [paths]}` objects.
+
+```json
+{"Where are orders validated before checkout?": "src/orders/validate.py"}
+```
+
+```bash
+srag eval questions.json
+srag eval questions.json --boost 'docs/*=-0.05' --json
+```
+
+It embeds every question once, ranks the full collection and reports each expected file's rank among distinct files. It also reports mean reciprocal rank, hits at 1, 5 and 10, and whether the file appears in the `--top-k` and `--max-per-file` selection that search and ask would return. Eval prints no source content. Compare settings on the same collection, and include questions whose answers live in documentation before demoting `docs/`.
+
 ## Bash CLI
 
 From a Git checkout, run `make install` to copy the standalone Bash CLI to `~/.local/bin/rag` and install its PDF helper. Bash uses a separate index from Python.
