@@ -166,6 +166,45 @@ class PathRuleCliTests(unittest.TestCase):
             self.run_cli("explain", "topic")
         self.api.assert_not_called()
 
+    def mcp(self, *requests, setup=()):
+        out = io.StringIO()
+        stdin = "".join(json.dumps(r) + "\n" for r in requests)
+        with (
+            patch.object(cli, "load_settings", return_value=self.settings),
+            patch.object(sys, "argv", ["srag", *setup, "mcp"]),
+            patch.object(sys, "stdin", io.StringIO(stdin)),
+            redirect_stdout(out),
+            redirect_stderr(io.StringIO()),
+        ):
+            cli.main()
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_mcp_calls_scope_per_request(self):
+        def call(i, **arguments):
+            return {"id": i, "method": "tools/call",
+                    "params": {"name": "search", "arguments": {"query": "topic", **arguments}}}
+
+        def ids(reply):
+            return [json.loads(row)["id"] for row in reply["result"]["content"][0]["text"].splitlines()]
+
+        self.settings["PATH_BOOST"] = "docs/*=-1"
+        listing, plain, scoped, boosted, bad, wrong = self.mcp(
+            {"id": 0, "method": "tools/list"},
+            call(1),
+            call(2, only=["app/*"]),
+            call(3, boost=["docs/*=0"]),
+            call(4, boost=["docs"]),
+            call(5, only="app/*"),
+        )
+        schema = listing["result"]["tools"][0]["inputSchema"]["properties"]
+        self.assertEqual(set(schema), {"query", "only", "boost"})
+        self.assertEqual(ids(plain)[0], "tests/FooTest.php#L1-L9")
+        self.assertEqual(ids(scoped), ["app/Foo.php#L1-L20", "app/Bar.php#L1-L20"])
+        self.assertEqual(ids(boosted)[0], "docs/guide.md#L1-L5")
+        for reply in (bad, wrong):
+            self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(self.create.call_count, 3)
+
     def write_questions(self, data):
         path = self.root / "questions.json"
         path.write_text(json.dumps(data))
