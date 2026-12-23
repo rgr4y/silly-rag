@@ -11,8 +11,11 @@ Strategy:
 
 from __future__ import annotations
 
+from collections import Counter
+import fnmatch
 import os
 import pathlib
+import stat
 import re
 import subprocess
 import sys
@@ -312,18 +315,50 @@ def _extract_pdf(pdf_path: pathlib.Path, repo: pathlib.Path) -> str | None:
 
 
 # -- enumerate files --
+class ScanError(Exception):
+    """A partial file listing must not become an authoritative index."""
+
+
 def list_files(repo: pathlib.Path) -> list[pathlib.Path]:
+    if not repo.is_dir():
+        raise ScanError("Repository directory unavailable. Previous index preserved.")
     if (repo / ".git").exists():
         try:
             out = subprocess.run(
                 ["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
                 capture_output=True, check=True, timeout=30)
-            files = [repo / p for p in out.stdout.decode().split("\0") if p]
+            files = [repo / os.fsdecode(p) for p in out.stdout.split(b"\0") if p]
             print(f"  git ls-files: {len(files)} tracked/untracked", file=sys.stderr)
             return files
-        except Exception as e:
-            print(f"  git ls-files failed ({e}), walking", file=sys.stderr)
-    return [p for p in repo.rglob("*") if p.is_file()]
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ScanError("Git file listing failed. Previous index preserved.") from exc
+
+    def fail(error):
+        raise ScanError("Directory traversal failed. Previous index preserved.") from error
+
+    files = []
+    for root, dirs, names in os.walk(repo, onerror=fail):
+        dirs[:] = [name for name in dirs if name not in SKIP_DIRS]
+        files.extend(pathlib.Path(root) / name for name in names)
+    return files
+
+
+def _skip_dir(rel: str) -> bool:
+    # Entries such as public/build span several path segments.
+    path = "/" + pathlib.PurePath(rel).parent.as_posix() + "/"
+    return any(f"/{name}/" in path for name in SKIP_DIRS)
+
+
+def _unique_chunk_ids(chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep the last occurrence at the ID retained by legacy INSERT OR REPLACE."""
+    remaining = Counter(key for key, _ in chunks)
+    result = []
+    for key, content in chunks:
+        remaining[key] -= 1
+        if remaining[key]:
+            key = f"{key}~{remaining[key] + 1}"
+        result.append((key, content))
+    return result
 
 
 # -- main chunking entry point --
@@ -334,7 +369,9 @@ def chunk_repo(
     prose_overlap: int,
     use_ast: bool,
     verbose: int = 0,
+    exclude: tuple[str, ...] | list[str] = (),
 ) -> list[tuple[str, str]]:
+    """Chunk every selected file. Paths matching an exclude glob (fnmatch, * spans /) are skipped."""
     if use_ast:
         _ensure_ts()
 
@@ -342,25 +379,41 @@ def chunk_repo(
     all_chunks: list[tuple[str, str]] = []
     nf = ast_n = regex_n = prose_n = 0
     skipped: list[tuple[str, str]] = []
+    excluded = 0
 
     for p in files:
         suffix = p.suffix.lower()
-        if not p.is_file() or suffix not in exts:
+        if suffix not in exts:
             continue
         if p.name in SKIP_NAMES:
             continue
-        if any(s in p.parts for s in SKIP_DIRS):
-            continue
         rel = str(p.relative_to(repo))
-        if p.stat().st_size > 1_000_000:
+        if _skip_dir(rel):
+            continue
+        if any(fnmatch.fnmatchcase(pathlib.PurePath(rel).as_posix(), glob) for glob in exclude):
+            excluded += 1
+            continue
+        try:
+            info = p.stat()
+        except FileNotFoundError:
+            # Git still lists tracked paths removed from the working tree.
+            if (repo / ".git").exists() and repo.is_dir() and not p.is_symlink():
+                continue
+            raise ScanError(f"File disappeared during scan: {rel}")
+        except OSError as exc:
+            raise ScanError(f"Cannot inspect {rel}. Previous index preserved.") from exc
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_size > 1_000_000:
             skipped.append((rel, ">1MB"))
             continue
         try:
             text = _extract_pdf(p, repo) if suffix == ".pdf" else p.read_text(errors="ignore")
         except Exception as exc:
-            skipped.append((rel, str(exc)))
-            continue
-        if text is None or not text.strip():
+            raise ScanError(f"Cannot read {rel}. Previous index preserved.") from exc
+        if text is None:
+            raise ScanError(f"Cannot extract {rel}. Previous index preserved.")
+        if not text.strip():
             skipped.append((rel, "empty/no text"))
             continue
 
@@ -387,6 +440,7 @@ def chunk_repo(
             method = "prose"
             prose_n += 1
 
+        chunks = _unique_chunk_ids(chunks)
         nf += 1
         all_chunks.extend(chunks)
 
@@ -401,6 +455,8 @@ def chunk_repo(
                 preview = content[:200].replace("\n", "\\n")
                 print(f"    {preview}{'...' if len(content) > 200 else ''}", file=sys.stderr)
 
+    if excluded:
+        print(f"  excluded {excluded} file(s) by pattern", file=sys.stderr)
     print(f"chunked {nf} files -> {len(all_chunks)} chunks "
           f"(ast: {ast_n}, regex: {regex_n}, prose: {prose_n})", file=sys.stderr)
     if skipped:
