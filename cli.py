@@ -6,6 +6,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -127,6 +128,21 @@ def _connection_reason(error):
     return None
 
 
+class _PinnedProvider:
+    """Route every embedding request to one OpenRouter provider, without fallbacks or data collection.
+
+    Providers can serve one model name at different precisions, so mixing them would mix vector spaces.
+    """
+
+    def __init__(self, client, provider):
+        self._client = client
+        self._routing = {"only": [provider], "allow_fallbacks": False, "data_collection": "deny"}
+        self.embeddings = self
+
+    def create(self, **kwargs):
+        return self._client.embeddings.create(**kwargs, extra_body={"provider": self._routing})
+
+
 @contextmanager
 def _api_client(args, service):
     embedding = service == "embedding"
@@ -139,9 +155,10 @@ def _api_client(args, service):
     if not key:
         raise UserError(f"Set {prefix}_API_KEY in the environment or silly-rag/config.env.")
     target = f"{service} service at {endpoint}"
+    provider = getattr(args, "embed_provider", "") if embedding else ""
     try:
         with OpenAI(base_url=base, api_key=key) as client:
-            yield client
+            yield _PinnedProvider(client, provider) if provider else client
     except (APITimeoutError, httpx.TimeoutException) as exc:
         raise UserError(f"Timed out waiting for the {target}. Try again shortly.") from exc
     except (APIConnectionError, httpx.TransportError) as exc:
@@ -665,6 +682,8 @@ def _main():
     parser.add_argument("--embed-model", default=settings.get("EMBED_MODEL", "text-embedding-3-small"))
     parser.add_argument("--embed-space", default=settings.get("EMBED_SPACE", ""),
                         help="Optional embedding revision or space identifier")
+    parser.add_argument("--embed-provider", default=settings.get("EMBED_PROVIDER", ""),
+                        help="OpenRouter provider slug to pin for embeddings, such as nebius (EMBED_PROVIDER)")
     parser.add_argument("--chat-model", default=settings.get("CHAT_MODEL", "gpt-4.1"))
     parser.add_argument("--chunk-chars", type=int, default=int(settings.get("CHUNK_CHARS", "1800")))
     parser.add_argument("--prose-overlap", type=int, default=int(settings.get("PROSE_OVERLAP", settings.get("OVERLAP", "200"))))
@@ -731,6 +750,13 @@ def _main():
         parser.error(str(exc))
     args.path_rules = PathRules(getattr(args, "only", []), boosts)
     args.exclude = [*settings.get("EXCLUDE", "").split(), *args.exclude]
+    provider = args.embed_provider.strip()
+    if provider and not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", provider):
+        parser.error("EMBED_PROVIDER takes one OpenRouter provider slug, such as nebius or nebius/bf16")
+    args.embed_provider = provider
+    if provider:
+        # The provider is part of the vector space: a different one needs a separate collection.
+        args.embed_space = f"{args.embed_space};provider={provider}" if args.embed_space else f"provider={provider}"
     resolve_api_settings(args, settings)
     args.mcp_timeout = int(settings.get("MCP_TIMEOUT", "120"))
 
