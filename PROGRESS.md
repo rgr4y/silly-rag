@@ -41,3 +41,36 @@
 - CLI smoke test: `--port 0` banner, stdio initialize, bad `MCP_PORT` error.
 - Not tested against a real MCP client (Claude Code `--transport http`).
 - Makefile: `install` now runs `install-bash` (previous behavior) and `install-py` (`$(PYTHON) -m pip install --upgrade ".[fast]"`, `PYTHON ?= python3`). `make bump [PART=patch|minor|major]` runs `scripts/bump_version.py`, which updates both version strings and fails if they disagree. Bump tested on a copy (patch/minor/major/invalid); `install-py` tested into a temp venv. The live `~/.local/bin/srag` was not reinstalled. `scripts/` is not in the wheel.
+
+## 2026-12-23 — Qwen3 8B comparison, doc-question check, OpenRouter provider pinning
+
+**Outcome**
+- `EMBED_PROVIDER` / `--embed-provider` pins OpenRouter embeddings to one provider: `provider.only=[slug]`, `allow_fallbacks=false` and `data_collection=deny`. The slug becomes part of the collection's space, so a provider change needs a new collection. Chat requests are never pinned.
+- Why the pin matters: OpenRouter serves `qwen/qwen3-embedding-8b` from PrimeIntellect (bf16), Nebius (bf16), DeepInfra (unknown) and SiliconFlow (fp8).
+
+**Verification**
+- 58 tests pass. `ruff check .` and `git diff --check` are clean.
+- Live check from Chonk with openai 3.76: a `nebius` pin is answered by Nebius and a `deepinfra` pin by DeepInfra. An unknown slug returns 404 with no fallback.
+- 8B on a 6,004-chunk sample, Chonk `results/qwen8b-*/`. The sample is the 12 targets, the 0.6B top-40 competitor files, the targets' sibling directories and a stratified fill. On it, 0.6B reproduces its full-index ranks exactly.
+
+  | Code questions, file MRR | 0.6B | 8B Q6_K local | 8B OpenRouter |
+  |---|---|---|---|
+  | No path rules | 0.398 | 0.489 | 0.531 |
+  | docs/tests −0.1 | 0.674 | 0.743 | 0.750 |
+  | Source only | 0.736 | 0.861 | 0.861 |
+
+- Embedding throughput: OpenRouter about 18 chunks/s; local Q6_K on the RTX 2080 5–17 chunks/s at about 7 GiB VRAM. A full index is about 8M tokens, roughly $0.08.
+- Nine doc-answer questions (Chonk `data/repo_doc_questions.json`, `results/docq/`), 0.6B on the full index:
+
+  | Demotion | Doc MRR | Code MRR |
+  |---|---|---|
+  | None | 0.510 | 0.398 |
+  | −0.05 | 0.441 | 0.556 |
+  | −0.1 | 0.327 | 0.674 |
+
+  A global `PATH_BOOST` trades doc answers for code answers. The sample lacks 6 of the 9 doc targets, so 8B doc quality is unmeasured.
+- Cleanup: deleted the 8B GGUF and the llama.cpp image from Chonk. The 0.6B, mixedbread, nomic and perplexity models remain.
+
+**Follow-up**
+- Prefer scoping per query over a global demotion. Let MCP `search` and `ask` accept optional `only` and `boost` arguments, so the calling agent chooses code or docs per question.
+- Judge 8B on doc questions with a full OpenRouter index: `EMBED_PROVIDER=nebius`, a new collection, a temporary DB.

@@ -44,6 +44,8 @@ Run `srag index` again after editing the repository. It compares chunk text and 
 
 Python checks the configured model ID, vector dimensions and document format against collection metadata. Earlier collections with matching model and dimensions use the original raw document format. If you reuse one model name for different weights, set a distinct `EMBED_SPACE` or `--embed-space` and use a separate collection. An endpoint URL alone does not identify the weights. Qwen3 Embedding queries receive a retrieval instruction. Indexed document text stays unchanged.
 
+With OpenRouter, one model name can be served by several providers at different precisions, so mixed providers mean mixed vectors. Set `EMBED_PROVIDER` or `--embed-provider` to one provider slug, such as `nebius`. Every embedding request then sets `provider.only` to that slug, disables fallbacks, and sets `data_collection` to `deny`. A request fails rather than reach another provider. The slug becomes part of the collection's document format, so changing or removing it requires a new collection. Use this setting only with OpenRouter. Other endpoints may reject the routing field.
+
 ```bash
 srag search "order validation" --max-per-file 2
 srag ask "Where are orders validated?" --diverse
