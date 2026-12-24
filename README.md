@@ -42,7 +42,11 @@ claude mcp add --transport http srag http://127.0.0.1:8765/mcp
 
 Run `srag index` again after editing the repository. It compares chunk text and IDs, embeds only new or changed chunks, and removes stale chunks from the selected collection. A successful scan defines the full collection, so narrowing `EXTS` also removes excluded files. Failed scans and incomplete embedding batches leave the earlier index available. A concurrent database update cancels publication. Retry the command in that case.
 
-Python checks the configured model ID, vector dimensions and document format against collection metadata. Earlier collections with matching model and dimensions use the original raw document format. If you reuse one model name for different weights, set a distinct `EMBED_SPACE` or `--embed-space` and use a separate collection. An endpoint URL alone does not identify the weights. Qwen3 Embedding queries receive a retrieval instruction. Indexed document text stays unchanged.
+Python checks the configured model ID, vector dimensions and document format against collection metadata. Earlier collections with matching model and dimensions use the original raw document format. If you reuse one model name for different weights, set a distinct `EMBED_SPACE` or `--embed-space` and use a separate collection. An endpoint URL alone does not identify the weights. Qwen3 Embedding queries are embedded twice in one request, once with a source-code retrieval instruction and once with a documentation one; each chunk scores by its better match. Indexed document text stays unchanged, so this needs no reindex.
+
+With OpenRouter, one model name can be served by several providers at different precisions, so mixed providers mean mixed vectors. Set `EMBED_PROVIDER` or `--embed-provider` to one provider slug, such as `nebius`. Every embedding request then sets `provider.only` to that slug, disables fallbacks, and sets `data_collection` to `deny`. A request fails rather than reach another provider. The slug becomes part of the collection's document format, so changing or removing it requires a new collection. Use this setting only with OpenRouter. Other endpoints may reject the routing field.
+
+Set `EMBED_CONCURRENCY` or `--embed-concurrency` to keep several embedding requests in flight while indexing. Batches are staged in their original order, and any failed request discards the whole run, leaving the previous index in place.
 
 ```bash
 srag search "order validation" --max-per-file 2
@@ -64,6 +68,8 @@ srag --exclude 'public/vendor/*' index
 ```
 
 `--only` searches matching files and nothing else. `--boost GLOB=DELTA` adds `DELTA` to the cosine similarity of matching files before ranking. Similarity ranges from -1 to 1, and nearby results often differ by a few hundredths, so start with small values. The first matching rule applies. Command-line boosts come before `PATH_BOOST`, so they override it for the same files. Results report `score`, the ranking value, and `similarity`, the raw cosine.
+
+MCP `search` and `ask` accept optional `only` and `boost` arrays with the same syntax, so the calling agent can scope each query to implementation or documentation. Per-call boosts come before configured ones. A per-call `only` replaces the configured one.
 
 `EXCLUDE` and `--exclude` keep matching files out of the index. Use them for vendored or generated files that a repository commits. Exclusion changes the scan, so the next `srag index` removes matching chunks without embedding anything. Removing a pattern re-embeds those files.
 

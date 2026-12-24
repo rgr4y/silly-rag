@@ -86,6 +86,20 @@ class McpTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("a.py", json.loads(body)["result"]["content"][0]["text"])
 
+            # Scope applies to one request only: the next unscoped call sees the configured rules.
+            args.path_rules = cli.PathRules((), [("docs/*", -1.0)])
+            with patch.object(cli, "_search", return_value=[]) as search:
+                for scope in ({"only": ["app/*"], "boost": ["docs/*=0"]}, {}):
+                    status, _ = post({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                                      "params": {"name": "search", "arguments": {"query": "q", **scope}}})
+                    self.assertEqual(status, 200)
+                status, body = post({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                     "params": {"name": "search", "arguments": {"query": "q", "only": "app/*"}}})
+            self.assertEqual((status, json.loads(body)["error"]["code"]), (200, -32602))
+            scoped, plain = (c.args[0].path_rules for c in search.call_args_list)
+            self.assertEqual((scoped.only, scoped.boosts), (("app/*",), (("docs/*", 0.0), ("docs/*", -1.0))))
+            self.assertIs(plain, args.path_rules)
+
             status, _ = post({"jsonrpc": "2.0", "id": 3, "method": "ping"}, origin="https://evil.example")
             self.assertEqual(status, 403)
 

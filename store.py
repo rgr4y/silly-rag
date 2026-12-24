@@ -6,7 +6,8 @@ import math
 import sqlite3
 import struct
 import sys
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatchcase
 from pathlib import Path
 from time import perf_counter
@@ -240,8 +241,12 @@ class Store:
     def embed_and_store(
         self, collection: str, entries: list[tuple[str, str]], client: OpenAI | None,
         model: str, batch_size: int = 50, repo_path: str | None = None, *,
-        obsolete=(), space="", version=None,
+        obsolete=(), space="", version=None, concurrency=1,
     ) -> int:
+        """Embed entries into a staging table, then publish them and drop obsolete IDs in one transaction.
+
+        With concurrency > 1, up to that many requests run at once. Results are staged in input order.
+        """
         if entries and client is None:
             raise IndexValidationError("Embedding client required for new or modified chunks.")
         if not entries and not obsolete:
@@ -250,21 +255,37 @@ class Store:
             raise IndexValidationError("Finish the current transaction before indexing.")
         if batch_size <= 0:
             raise IndexValidationError("Batch size must be positive.")
+        if concurrency < 1:
+            raise IndexValidationError("Embedding concurrency must be at least 1.")
         if version is None:
             version = self.data_version()
         dims = self.check_space(collection, model, space, repo_path)
         # Only the connection-local staging table changes during network requests.
         self.db.execute("CREATE TEMP TABLE staged(id TEXT PRIMARY KEY, content TEXT, vector BLOB)")
+        batches = [entries[start:start + batch_size] for start in range(0, len(entries), batch_size)]
+
+        def fetch(batch):
+            return client.embeddings.create(input=[text for _, text in batch], model=model)
+
+        pool = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
         try:
-            for start in range(0, len(entries), batch_size):
-                batch = entries[start:start + batch_size]
-                response = client.embeddings.create(input=[text for _, text in batch], model=model)
+            # Keep a bounded window of requests in flight so finished vectors never pile up.
+            pending = deque()
+            submitted = done = embedded = 0
+            while done < len(batches):
+                while pool and submitted < len(batches) and len(pending) < 2 * concurrency:
+                    pending.append(pool.submit(fetch, batches[submitted]))
+                    submitted += 1
+                batch = batches[done]
+                response = pending.popleft().result() if pool else fetch(batch)
                 with self.db:
                     vectors = checked_vectors(response, len(batch), dims)
                     for (key, text), vector in zip(batch, vectors, strict=True):
                         dims = len(vector)
                         self.db.execute("INSERT INTO staged VALUES (?,?,?)", (key, text, _pack(vector)))
-                print(f"  embedded {start + len(batch)}/{len(entries)}", file=sys.stderr)
+                done += 1
+                embedded += len(batch)
+                print(f"  embedded {embedded}/{len(entries)}", file=sys.stderr)
 
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -277,18 +298,21 @@ class Store:
                     "INSERT OR REPLACE INTO embeddings(collection_id,id,content,embedding) "
                     "SELECT ?,id,content,vector FROM staged", (cid,))
         finally:
+            if pool:
+                pool.shutdown(wait=True, cancel_futures=True)
             self.db.execute("DROP TABLE temp.staged")
         return len(entries)
 
     def similar(
         self,
         collection: str,
-        query_vec: list[float],
+        query_vec: list[float] | list[list[float]],
         top_k: int = 8, *, model=None, space="", max_per_file=0, stats=None,
         rules: PathRules | None = None, content=True,
     ) -> list[dict]:
         """Rank chunks by cosine similarity plus any path boost.
 
+        query_vec may hold several query vectors; a chunk's similarity is then its best match.
         Each result has score (ranking value) and similarity (raw cosine).
         With content=False, rows carry no source text.
         """
@@ -296,6 +320,10 @@ class Store:
             raise IndexValidationError("Maximum per file must be nonnegative.")
         if top_k <= 0:
             return []
+        queries = [list(q) for q in query_vec] if len(query_vec) and hasattr(query_vec[0], "__len__") \
+            else [list(query_vec)]
+        if len({len(q) for q in queries}) > 1:
+            raise IndexValidationError("Query vectors must share one dimension.")
 
         # Keep the ranking and content reads on the same SQLite snapshot.
         # A caller may already own a transaction with uncommitted writes.
@@ -304,9 +332,9 @@ class Store:
             start_time = perf_counter()
             if model is not None:
                 dims = self.check_space(collection, model, space)
-                if dims is not None and dims != len(query_vec):
+                if dims is not None and dims != len(queries[0]):
                     raise IndexValidationError(
-                        f"Embedding dimensions mismatch: expected {dims}, got {len(query_vec)}."
+                        f"Embedding dimensions mismatch: expected {dims}, got {len(queries[0])}."
                     )
             cid = self._collection_id(collection)
             if cid is None:
@@ -318,7 +346,7 @@ class Store:
             )
             rank = self._similar_numpy if _HAS_NUMPY else self._similar_pure
             rules = rules or None
-            candidates, filtered = rank(rows, query_vec, None if max_per_file else top_k, rules)
+            candidates, filtered = rank(rows, queries, None if max_per_file else top_k, rules)
             ranked, excluded, counts = cap_per_file(candidates, top_k, max_per_file)
             if stats is not None:
                 rank_ms = round((perf_counter() - start_time) * 1000, 3)
@@ -346,25 +374,27 @@ class Store:
         finally:
             self.db.execute("RELEASE similarity_search")
 
-    def _similar_numpy(self, rows, query_vec, top_k, rules=None):
-        q = np.asarray(query_vec, dtype=np.float32)
-        q_norm = np.linalg.norm(q)
-        if q_norm == 0:
+    def _similar_numpy(self, rows, queries, top_k, rules=None):
+        q = np.asarray(queries, dtype=np.float32)
+        q_norm = np.linalg.norm(q, axis=1)
+        q, q_norm = q[q_norm > 0], q_norm[q_norm > 0]
+        if not len(q):
             return [], 0
+        width = q.shape[1]
 
         # _pack stores native float32 values. Rank in blocks to bound memory
         # while retaining the original score order and tie handling.
         ids = []
         scores = []
         while batch := rows.fetchmany(1024):
-            if any(len(blob) != q.nbytes for _, blob in batch):
+            if any(len(blob) != 4 * width for _, blob in batch):
                 raise IndexValidationError("Stored vector dimensions do not match the query")
             ids.extend(key for key, _ in batch)
             data = b"".join(blob for _, blob in batch)
-            matrix = np.frombuffer(data, dtype=np.float32).reshape(len(batch), q.size)
-            norms = np.linalg.norm(matrix, axis=1) * q_norm
+            matrix = np.frombuffer(data, dtype=np.float32).reshape(len(batch), width)
+            norms = np.linalg.norm(matrix, axis=1)[:, None] * q_norm
             norms[norms == 0] = 1.0
-            scores.append((matrix @ q) / norms)
+            scores.append(((matrix @ q.T) / norms).max(axis=1))
         if not scores:
             return [], 0
         raw = np.concatenate(scores)
@@ -382,24 +412,25 @@ class Store:
             top_idx = np.argsort(values)[::-1][:top_k]
         return ((ids[i], float(values[i]), float(raw[i])) for i in top_idx), filtered
 
-    def _similar_pure(self, rows, query_vec, top_k, rules=None):
-        q_norm = math.sqrt(sum(x * x for x in query_vec))
-        if q_norm == 0:
+    def _similar_pure(self, rows, queries, top_k, rules=None):
+        queries = [(q, n) for q in queries if (n := math.sqrt(sum(x * x for x in q)))]
+        if not queries:
             return [], 0
+        width = len(queries[0][0])
 
         scored = []
         filtered = 0
         for eid, blob in rows:
-            if len(blob) != len(query_vec) * 4:
+            if len(blob) != width * 4:
                 raise IndexValidationError("Stored vector dimensions do not match the query")
             delta = rules.delta(eid) if rules else 0.0
             if delta is None:
                 filtered += 1
                 continue
             vec = _unpack(blob)
-            dot = sum(a * b for a, b in zip(query_vec, vec))
             v_norm = math.sqrt(sum(x * x for x in vec))
-            score = dot / (q_norm * v_norm) if v_norm > 0 else 0.0
+            score = max(sum(a * b for a, b in zip(q, vec)) / (q_norm * v_norm)
+                        for q, q_norm in queries) if v_norm > 0 else 0.0
             scored.append((score + delta, eid, score))
 
         scored.sort(reverse=True)

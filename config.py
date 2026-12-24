@@ -31,7 +31,7 @@ def load_settings() -> dict[str, str]:
     names = (
         "OPENAI_BASE_URL", "OPENAI_API_KEY", "CHAT_MODEL",
         "EMBED_BASE_URL", "EMBED_API_KEY", "EMBED_MODEL", "EMBED_SPACE", "MAX_PER_FILE",
-        "EXCLUDE", "PATH_BOOST",
+        "EXCLUDE", "PATH_BOOST", "EMBED_PROVIDER", "EMBED_CONCURRENCY",
         "REPO", "COLLECTION", "EXTS", "CHUNK_CHARS", "OVERLAP",
         "PROSE_OVERLAP", "TOP_K", "BATCH_SIZE", "USE_AST", "SRAG_DB",
         "ANSI_OUT", "SYSTEM_PROMPT", "MCP_TIMEOUT", "MCP_PORT", "MCP_HOST",

@@ -6,6 +6,7 @@ import argparse
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -15,6 +16,7 @@ import sys
 import threading
 from time import perf_counter
 from contextlib import closing, contextmanager, nullcontext
+from copy import copy
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -127,6 +129,21 @@ def _connection_reason(error):
     return None
 
 
+class _PinnedProvider:
+    """Route every embedding request to one OpenRouter provider, without fallbacks or data collection.
+
+    Providers can serve one model name at different precisions, so mixing them would mix vector spaces.
+    """
+
+    def __init__(self, client, provider):
+        self._client = client
+        self._routing = {"only": [provider], "allow_fallbacks": False, "data_collection": "deny"}
+        self.embeddings = self
+
+    def create(self, **kwargs):
+        return self._client.embeddings.create(**kwargs, extra_body={"provider": self._routing})
+
+
 @contextmanager
 def _api_client(args, service):
     embedding = service == "embedding"
@@ -139,9 +156,10 @@ def _api_client(args, service):
     if not key:
         raise UserError(f"Set {prefix}_API_KEY in the environment or silly-rag/config.env.")
     target = f"{service} service at {endpoint}"
+    provider = getattr(args, "embed_provider", "") if embedding else ""
     try:
         with OpenAI(base_url=base, api_key=key) as client:
-            yield client
+            yield _PinnedProvider(client, provider) if provider else client
     except (APITimeoutError, httpx.TimeoutException) as exc:
         raise UserError(f"Timed out waiting for the {target}. Try again shortly.") from exc
     except (APIConnectionError, httpx.TransportError) as exc:
@@ -174,35 +192,41 @@ def _store(args) -> Store:
     return Store(args.db)
 
 
+# Qwen3 Embedding is instruction-aware. Two intents, scored by each chunk's best match, beat one
+# generic instruction on code and doc questions alike (see PROGRESS.md, 2026-12-23).
+QWEN3_INSTRUCTIONS = (
+    "Given a question about a software system, retrieve the source code that implements the answer",
+    "Given a question about a software system, retrieve the documentation passage that states the answer",
+)
+
+
 def _query_input(model, query):
+    """Return the query format label and the texts to embed for one query."""
     if "qwen3-embedding" in model.lower():
-        return "qwen3", (
-            "Instruct: Given a technical question, retrieve relevant code or passages "
-            "that answer it\nQuery: " + query
-        )
-    return "raw", query
+        return "qwen3-dual", [f"Instruct: {task}\nQuery: {query}" for task in QWEN3_INSTRUCTIONS]
+    return "raw", [query]
 
 
 def _search(args, query, stats=None):
     start = perf_counter()
     space = getattr(args, "embed_space", "")
     limit = getattr(args, "max_per_file", 0)
-    prefix, text = _query_input(args.embed_model, query)
+    prefix, texts = _query_input(args.embed_model, query)
     with closing(_store(args)) as store:
         dims = store.check_space(args.collection, args.embed_model, space)
         if dims is None:
             raise UserError(f"Collection {args.collection} not found. Run index first.")
         before_embed = perf_counter()
         with _api_client(args, "embedding") as client:
-            response = client.embeddings.create(input=[text], model=args.embed_model)
-            vector = next(checked_vectors(response, 1, dims))
+            response = client.embeddings.create(input=texts, model=args.embed_model)
+            vectors = list(checked_vectors(response, len(texts), dims))
         after_embed = perf_counter()
-        results = store.similar(args.collection, vector, args.top_k, model=args.embed_model,
+        results = store.similar(args.collection, vectors, args.top_k, model=args.embed_model,
                                 space=space, max_per_file=limit, stats=stats,
                                 rules=getattr(args, "path_rules", None))
     if stats is not None:
-        stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vector),
-                     space=document_space(space), prefix=prefix, top_k=args.top_k, max_per_file=limit,
+        stats.update(collection=args.collection, model=args.embed_model, dimensions=len(vectors[0]),
+                     space=document_space(space), prefix=prefix, query_vectors=len(vectors), top_k=args.top_k, max_per_file=limit,
                      selected=len(results), embed_ms=round((after_embed-before_embed)*1000, 3),
                      total_ms=round((perf_counter()-start)*1000, 3))
     return results
@@ -270,13 +294,18 @@ def cmd_eval(args):
         if dims is None:
             raise UserError(f"Collection {args.collection} not found. Run index first.")
         total = store.count(args.collection)
-        texts = [_query_input(args.embed_model, case["query"])[1] for case in cases]
-        vectors = []
+        per_case = [_query_input(args.embed_model, case["query"])[1] for case in cases]
+        texts = [text for group in per_case for text in group]
+        flat = []
         with _api_client(args, "embedding") as client:
             for first in range(0, len(texts), args.batch_size):
                 batch = texts[first:first + args.batch_size]
                 response = client.embeddings.create(input=batch, model=args.embed_model)
-                vectors.extend(checked_vectors(response, len(batch), dims))
+                flat.extend(checked_vectors(response, len(batch), dims))
+        vectors, used = [], 0
+        for group in per_case:
+            vectors.append(flat[used:used + len(group)])
+            used += len(group)
         rows = []
         for case, vector in zip(cases, vectors, strict=True):
             ranking = store.similar(args.collection, vector, total, model=args.embed_model, space=space,
@@ -380,6 +409,8 @@ def cmd_index(args):
 
     if args.batch_size <= 0:
         raise UserError("Batch size must be positive.")
+    if getattr(args, "embed_concurrency", 1) < 1:
+        raise UserError("Embedding concurrency must be at least 1.")
     if args.chunk_chars <= 0 or not 0 <= args.prose_overlap < args.chunk_chars:
         raise UserError("Prose overlap must be nonnegative and smaller than the chunk budget.")
     if not exts:
@@ -407,7 +438,8 @@ def cmd_index(args):
             print(f"[3/3] updating collection '{collection}'...", file=sys.stderr)
             store.embed_and_store(collection, todo, client, args.embed_model,
                                   args.batch_size, repo_path=args.repo, obsolete=obsolete,
-                                  space=space, version=version)
+                                  space=space, version=version,
+                                  concurrency=getattr(args, "embed_concurrency", 1))
     print("done.", file=sys.stderr)
 
 
@@ -507,14 +539,44 @@ def cmd_chat(args):
         print()
 
 
+MCP_SCOPE = {
+    "only": {
+        "type": "array", "items": {"type": "string"},
+        "description": "Search only files matching these globs, where * also matches /. "
+                       "For example [\"app/*\", \"src/*\"] for implementation or [\"docs/*\", \"*.md\"] for documentation.",
+    },
+    "boost": {
+        "type": "array", "items": {"type": "string"},
+        "description": "GLOB=DELTA rules added to cosine similarity (range -1 to 1), first match wins. "
+                       "For example [\"docs/*=-0.1\", \"tests/*=-0.1\"] to favour implementation.",
+    },
+}
+
+
+def _call_args(args, tool_args):
+    """Apply per-call path scope. Call rules come before configured ones, so they win."""
+    only, boosts = tool_args.get("only") or [], tool_args.get("boost") or []
+    if not (isinstance(only, list) and isinstance(boosts, list)
+            and all(isinstance(x, str) and x for x in [*only, *boosts])):
+        raise UserError("only and boost must be lists of non-empty strings.")
+    if not only and not boosts:
+        return args
+    configured = args.path_rules
+    call = copy(args)
+    call.path_rules = PathRules(only or configured.only,
+                                [*map(parse_boost, boosts), *configured.boosts])
+    return call
+
+
 def cmd_mcp(args):
     tools = [
         {
             "name": "search",
-            "description": "Semantic search: returns top-k relevant chunks. Each chunk has a header (file/lang/symbol/lines).",
+            "description": ("Semantic search: returns top-k relevant chunks. Each chunk has a header "
+                            "(file/lang/symbol/lines). Use only/boost to scope to code or documentation."),
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "Search query"}},
+                "properties": {"query": {"type": "string", "description": "Search query"}, **MCP_SCOPE},
                 "required": ["query"],
             },
         },
@@ -523,7 +585,7 @@ def cmd_mcp(args):
             "description": "Ask a question about the codebase (RAG: retrieve + LLM answer). Slower than search.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "description": "Question to ask"}},
+                "properties": {"query": {"type": "string", "description": "Question to ask"}, **MCP_SCOPE},
                 "required": ["query"],
             },
         },
@@ -564,15 +626,20 @@ def cmd_mcp(args):
 
     def call_tool(req_id, params):
         name = params.get("name")
-        q = (params.get("arguments") or {}).get("query", "")
+        tool_args = params.get("arguments") or {}
+        q = tool_args.get("query", "")
+        try:
+            call = _call_args(args, tool_args)
+        except (UserError, IndexValidationError) as exc:
+            return _error(req_id, f"invalid arguments: {exc}", -32602)
         if name == "search":
             def do_search():
-                results = _search(args, q)
+                results = _search(call, q)
                 return "\n".join(json.dumps(r) for r in results)
             fn = do_search
         elif name == "ask":
             def do_ask():
-                results = _search(args, q)
+                results = _search(call, q)
                 ctx = "\n".join(f"--- {r['id']} ---\n{r['content']}\n" for r in results)
                 system = args.system_prompt or DEFAULT_SYSTEM_PROMPT
                 with _api_client(args, "chat") as client:
@@ -741,10 +808,14 @@ def _main():
     parser.add_argument("--embed-model", default=settings.get("EMBED_MODEL", "text-embedding-3-small"))
     parser.add_argument("--embed-space", default=settings.get("EMBED_SPACE", ""),
                         help="Optional embedding revision or space identifier")
+    parser.add_argument("--embed-provider", default=settings.get("EMBED_PROVIDER", ""),
+                        help="OpenRouter provider slug to pin for embeddings, such as nebius (EMBED_PROVIDER)")
     parser.add_argument("--chat-model", default=settings.get("CHAT_MODEL", "gpt-4.1"))
     parser.add_argument("--chunk-chars", type=int, default=int(settings.get("CHUNK_CHARS", "1800")))
     parser.add_argument("--prose-overlap", type=int, default=int(settings.get("PROSE_OVERLAP", settings.get("OVERLAP", "200"))))
     parser.add_argument("--batch-size", type=int, default=int(settings.get("BATCH_SIZE", "50")))
+    parser.add_argument("--embed-concurrency", type=int, default=int(settings.get("EMBED_CONCURRENCY", "1")),
+                        help="Embedding requests in flight while indexing (EMBED_CONCURRENCY)")
     parser.add_argument("--no-ast", action="store_true", default=settings.get("USE_AST", "1") == "0")
     parser.add_argument("--base-url", help="Chat endpoint (OPENAI_BASE_URL)")
     parser.add_argument("--api-key", help="Chat credential (OPENAI_API_KEY)")
@@ -813,6 +884,13 @@ def _main():
         parser.error(str(exc))
     args.path_rules = PathRules(getattr(args, "only", []), boosts)
     args.exclude = [*settings.get("EXCLUDE", "").split(), *args.exclude]
+    provider = args.embed_provider.strip()
+    if provider and not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", provider):
+        parser.error("EMBED_PROVIDER takes one OpenRouter provider slug, such as nebius or nebius/bf16")
+    args.embed_provider = provider
+    if provider:
+        # The provider is part of the vector space: a different one needs a separate collection.
+        args.embed_space = f"{args.embed_space};provider={provider}" if args.embed_space else f"provider={provider}"
     resolve_api_settings(args, settings)
     args.mcp_timeout = int(settings.get("MCP_TIMEOUT", "120"))
     if not hasattr(args, "mcp_port"):

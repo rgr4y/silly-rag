@@ -36,6 +36,23 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(self.store.similar("sample", [0, 0]), [])
                 self.assertEqual(self.store.similar("sample", [2, 0], 0), [])
 
+    def test_several_query_vectors_rank_by_best_match(self):
+        for fast in {False, store._HAS_NUMPY}:
+            with self.subTest(fast=fast), patch.object(store, "_HAS_NUMPY", fast):
+                # [1, 0] alone puts d first; adding [0, 1] lifts b (3, 4) to its best match 0.8.
+                single = self.store.similar("sample", [[1, 0]], 10)
+                both = self.store.similar("sample", [[1, 0], [0, 1]], 10)
+                self.assertEqual([r["id"] for r in single], ["d", "b", "a", "c"])
+                self.assertEqual([r["id"] for r in both][:2], ["d", "b"])
+                self.assertAlmostEqual(both[1]["similarity"], 0.8, places=6)
+                self.assertEqual(self.store.similar("sample", [[0, 0], [1, 0]], 10)[0]["id"], "d")
+                self.assertEqual(self.store.similar("sample", [[0, 0]], 10), [])
+                with self.assertRaises(store.IndexValidationError):
+                    self.store.similar("sample", [[1, 0], [1, 0, 0]], 10)
+                flat = self.store.similar("sample", [2, 0], 10)
+                self.assertEqual([(r["id"], r["score"]) for r in flat],
+                                 [(r["id"], r["score"]) for r in self.store.similar("sample", [[2, 0]], 10)])
+
     @unittest.skipUnless(store._HAS_NUMPY, "requires numpy")
     def test_skips_python_unpacking_and_does_not_read_losing_content(self):
         statements = []
