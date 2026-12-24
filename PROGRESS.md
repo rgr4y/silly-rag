@@ -106,6 +106,7 @@
 **Index compatibility**
 - No rebuild with unchanged settings. The schema, packed vectors, document text and default space (`raw-v1`) are the same. Qwen3 rankings change because only the query side changed.
 - Setting, changing or removing `EMBED_PROVIDER` needs a new collection. 3.1.0 ignores that variable, so a leftover value makes every search fail with "Embedding mismatch" after the upgrade.
+- nd-dev64, where the bot's srag 3.1.0 container runs, is in that state (checked read-only 2026-12-24): `EMBED_PROVIDER` defaults to `primeintellect`, but the `notarydash-v2` collection (qwen3-embedding-8b, 4096 dimensions) is `raw-v1`. Clear the setting before upgrading to keep the index, or build a new collection to pin the provider.
 
 **Verification**
 - `python -m unittest discover -s tests`: 66 passed; with NumPy blocked, 66 passed, 1 skipped. `ruff check .` (0.14.2) and `git diff --check` are clean.
