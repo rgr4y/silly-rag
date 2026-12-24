@@ -95,3 +95,19 @@
   Dual instructions match the best single instruction overall without the doc-answer loss that demotion causes. Per-intent quotas gained nothing. 0.6B (`results/strategies-local06b/`): generic 0.446, dual 0.477 (docs 0.510 → 0.583, code flat).
 - Caveat: 21 questions; one question moves MRR by about 0.05.
 - 63 tests pass, also with NumPy blocked (1 skip). `ruff check .` and `git diff --check` are clean.
+
+## 2026-12-24 — Stranded retrieval commits brought to main (3.2.0)
+
+**Outcome**
+- Branch `feat/stranded-retrieval` cherry-picks e8e19ac, fcd42e8, 705281a and 23cf3cf. They were pushed to `feat/incremental-retrieval` but PR #1 merged without them, so 3.1.0 lacks provider pinning, MCP scoping, concurrent embedding and the dual Qwen3 query instructions.
+- MCP `only`/`boost` now live in the shared `call_tool`, so they work over stdio and HTTP. Each call gets its own copy of the settings, so concurrent HTTP requests do not affect each other's scope.
+- Version 3.1.0 → 3.2.0. Not tagged or released.
+
+**Index compatibility**
+- No rebuild with unchanged settings. The schema, packed vectors, document text and default space (`raw-v1`) are the same. Qwen3 rankings change because only the query side changed.
+- Setting, changing or removing `EMBED_PROVIDER` needs a new collection. 3.1.0 ignores that variable, so a leftover value makes every search fail with "Embedding mismatch" after the upgrade.
+
+**Verification**
+- `python -m unittest discover -s tests`: 66 passed; with NumPy blocked, 66 passed, 1 skipped. `ruff check .` (0.14.2) and `git diff --check` are clean.
+- Indexed two files with v3.1.0 into a temporary DB against a fake embedding server. This branch re-indexed with nothing to embed, left every row identical, and searched it. A fresh index with `EMBED_CONCURRENCY=4` stored identical rows.
+- No live embedding service or live index was used. The benchmark figures in the entries above were not re-run.
